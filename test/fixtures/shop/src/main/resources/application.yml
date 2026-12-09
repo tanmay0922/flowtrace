@@ -1,0 +1,5 @@
+server:
+  servlet:
+    context-path: /shop
+app:
+  api-prefix: /api/v1
