@@ -11,7 +11,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { indexSpringBackend } from "../indexers/spring.js";
+import { indexBackend } from "../indexers/project.js";
+import { detectProject } from "../indexers/detect.js";
 import { loadGraph, saveGraph } from "../graph/store.js";
 import { matchEndpoint, traceEndpoint, renderTraceText, renderTraceMermaid } from "../trace/backend.js";
 import type { FlowGraph } from "../graph/types.js";
@@ -19,32 +20,32 @@ import { indexFrontend, type FrontendIndex } from "../indexers/frontend.js";
 import { loadFrontend, saveFrontend } from "../graph/store.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText, renderFlowMermaid } from "../trace/flow.js";
 
-const server = new McpServer({ name: "flowtrace", version: "0.3.0" });
+const server = new McpServer({ name: "flowtrace", version: "0.4.0" });
 
 const cache = new Map<string, FlowGraph>();
 async function graphFor(backend: string): Promise<FlowGraph> {
   let g = cache.get(backend);
   if (!g) {
     try { g = await loadGraph(backend); }
-    catch { g = await indexSpringBackend(backend); await saveGraph(g); }
+    catch { g = await indexBackend(backend); await saveGraph(g); }
     cache.set(backend, g);
   }
   return g;
 }
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
-const backendArg = z.string().describe("Absolute path to the Spring Boot backend project root");
+const backendArg = z.string().describe("Absolute path to the backend project root (Spring Boot, Express or Django)");
 
 server.registerTool(
   "index_backend",
   {
-    description: "Parse a Spring Boot backend (controllers, OpenAPI spec, services, repositories, JPA entities) and cache the graph. Run again after big code changes.",
+    description: "Parse a backend — Spring Boot (controllers, OpenAPI, services, JPA, SQL), Express (routers, middleware, Mongoose/Sequelize/Prisma/SQL) or Django/DRF (urls, ViewSets, models) — and cache the graph. Warnings include broken wiring (unmounted routers, never-included urls.py, missing requires). Run again after big code changes.",
     inputSchema: { backend: backendArg },
   },
   async ({ backend }) => {
-    const g = await indexSpringBackend(backend);
+    const g = await indexBackend(backend);
     await saveGraph(g);
     cache.set(backend, g);
-    return text(`Indexed ${g.endpoints.length} endpoints, ${g.nodes.length} nodes, ${g.edges.length} edges.` +
+    return text(`Indexed ${g.framework} backend: ${g.endpoints.length} endpoints, ${g.nodes.length} nodes, ${g.edges.length} edges.` +
       (g.warnings.length ? `\nWarnings:\n- ${g.warnings.slice(0, 20).join("\n- ")}` : ""));
   },
 );
@@ -109,10 +110,14 @@ async function frontendFor(frontend: string): Promise<FrontendIndex> {
   let ix = feCache.get(frontend);
   if (!ix) {
     try { ix = await loadFrontend(frontend); }
-    catch { ix = await indexFrontend(frontend); await saveFrontend(ix); }
+    catch { ix = await indexFrontend(frontend, { exclude: await backendFilesIn(frontend) }); await saveFrontend(ix); }
     feCache.set(frontend, ix);
   }
   return ix;
+}
+/** In a repo with both sides (React + Express), keep server files out of the frontend index. */
+async function backendFilesIn(root: string): Promise<string[]> {
+  try { const d = await detectProject(root); return d.backend ? (await graphFor(root)).files ?? [] : []; } catch { return []; }
 }
 const frontendArg = z.string().describe("Absolute path to the frontend project root (Angular / React / TS / JS)");
 
@@ -123,7 +128,7 @@ server.registerTool(
     inputSchema: { frontend: frontendArg },
   },
   async ({ frontend }) => {
-    const ix = await indexFrontend(frontend);
+    const ix = await indexFrontend(frontend, { exclude: await backendFilesIn(frontend) });
     await saveFrontend(ix);
     feCache.set(frontend, ix);
     return text(`Indexed ${ix.framework.join(", ") || "js/ts"} frontend: ${ix.apiCalls.length} API calls, ${ix.units.filter((u) => u.kind === "component").length} components.` +
@@ -140,10 +145,8 @@ server.registerTool(
   },
   async ({ frontend, backend, only_problems }) => {
     const [fe, be] = await Promise.all([frontendFor(frontend), graphFor(backend)]);
-    let links = linkCalls(fe, be);
-    const unused = unusedEndpoints(links, be);
-    if (only_problems) links = links.filter((l) => l.status !== "matched");
-    return text(renderLinks(links, unused));
+    const links = linkCalls(fe, be);
+    return text(renderLinks(links, unusedEndpoints(links, be), { onlyProblems: only_problems }));
   },
 );
 

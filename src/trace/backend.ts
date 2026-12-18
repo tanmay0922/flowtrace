@@ -62,7 +62,9 @@ export interface TraceStep {
 export interface Trace {
   endpoint: Endpoint;
   steps: TraceStep[];
-  entities: { entity: string; table?: string; columns?: Record<string, string>; confidence: number; ops?: string[] }[];
+  entities: { entity: string; table?: string; columns?: Record<string, string>; confidence: number; ops?: string[]; via?: string }[];
+  /** Middleware / permissions that run before the handler but have no code in this repo (cors(), IsAuthenticated…). */
+  external: string[];
   dtos: { kind: "accepts" | "returns"; node: GraphNode }[];
 }
 
@@ -114,17 +116,21 @@ export function traceEndpoint(g: FlowGraph, endpointId: string, maxDepth = 6): T
 
   // tables reached through SQL strings / @Query in visited methods
   for (const st of steps) {
-    for (const u of (st.node.data?.sql as { table: string; op: string }[] | undefined) ?? []) {
+    for (const u of (st.node.data?.sql as { table: string; op: string; via?: string }[] | undefined) ?? []) {
       const existing = entities.find((e) => e.table === u.table);
       if (existing) { existing.ops = [...new Set([...(existing.ops ?? []), u.op])]; continue; }
-      entities.push({ entity: "(SQL)", table: u.table, confidence: 0.85, ops: [u.op] });
+      const tableNode = nodes.get(`table:${u.table}`);
+      entities.push({ entity: "(SQL)", table: u.table, confidence: 0.85, ops: [u.op], via: u.via ?? "sql",
+        columns: tableNode?.data?.columns as Record<string, string> | undefined });
     }
   }
 
   const dtos = (out.get(start) ?? []).filter((e) => e.kind === "accepts" || e.kind === "returns")
     .map((e) => ({ kind: e.kind as "accepts" | "returns", node: nodes.get(e.to)! })).filter((d) => d.node);
 
-  return { endpoint, steps, entities, dtos };
+  const external = (endpoint.before ?? []).filter((b) => !b.methodId)
+    .map((b) => (b.kind === "permission" ? `${b.method} (DRF permission)` : b.className === "external" ? b.method : `${b.className}: ${b.method}`));
+  return { endpoint, steps, entities, dtos, external };
 }
 
 /* ---------------- rendering ---------------- */
@@ -134,6 +140,7 @@ export function renderTraceText(t: Trace): string {
   const lines: string[] = [];
   lines.push(`${e.method} ${e.path}   [${e.source}, confidence ${e.confidence}]`);
   if (e.security) lines.push(`  security: ${e.security}`);
+  if (t.external.length) lines.push(`  before:   ${t.external.join(", ")}`);
   const p = e.params.filter((x) => x.in !== "body").map((x) => `${x.name} (${x.in}${x.required ? "" : ", optional"})`);
   if (p.length) lines.push(`  params:   ${p.join(", ")}`);
   for (const d of t.dtos) lines.push(`  ${d.kind === "accepts" ? "body:    " : "returns: "} ${d.node.name}${fieldsHint(d.node)}`);
@@ -150,7 +157,8 @@ export function renderTraceText(t: Trace): string {
     lines.push("  data touched:");
     for (const en of t.entities) {
       const ops = en.ops ? `  [${en.ops.join(", ")}]` : "";
-      const label = en.entity === "(SQL)" ? `table ${en.table} (raw SQL)` : `${en.entity} → table ${en.table ?? "?"}`;
+      const how = { sql: "raw SQL", mongoose: "Mongoose", sequelize: "Sequelize", prisma: "Prisma", django: "Django ORM", library: "via library" }[en.via ?? "sql"] ?? en.via;
+      const label = en.entity === "(SQL)" ? `table ${en.table} (${how})` : `${en.entity} → table ${en.table ?? "?"}`;
       lines.push(`    ${label}${ops}${en.confidence < 0.8 ? `  (? ${en.confidence})` : ""}`);
       if (en.columns) lines.push(`      ${Object.entries(en.columns).map(([f, c]) => (f === c ? f : `${f}:${c}`)).join(", ")}`);
     }

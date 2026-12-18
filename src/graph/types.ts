@@ -62,13 +62,13 @@ export interface Endpoint {
   /** Path inside the app (no context/servlet path) — what interceptor patterns match against. */
   appPath?: string;
   /** Interceptors / filters that run before the controller for this route. */
-  before?: { kind: "interceptor" | "filter"; className: string; method: string; methodId?: string; pattern: string }[];
+  before?: { kind: "interceptor" | "filter" | "middleware" | "permission"; className: string; method: string; methodId?: string; pattern: string }[];
   handler?: { className: string; method: string; loc: Location };
   params: Param[];
   requestBody?: string;       // DTO type name
   responseType?: string;      // unwrapped (ResponseEntity<List<X>> -> List<X>)
   /** Where the route definition came from. */
-  source: "annotation" | "interface-annotation" | "openapi";
+  source: "annotation" | "interface-annotation" | "openapi" | "express" | "django" | "library";
   confidence: number;
   security?: string;          // e.g. @PreAuthorize expression
 }
@@ -85,9 +85,15 @@ export interface Param {
 
 export interface FlowGraph {
   version: 1;
+  /** "spring" | "express" | "django" */
+  framework?: string;
   root: string;
+  /** Source files that belong to the backend (so a mixed repo's frontend indexer can skip them). */
+  files?: string[];
   indexedAt: string;
   endpoints: Endpoint[];
+  /** Routes defined in code but not reachable (router never mounted, urls.py never included). Paths lack the missing prefix. */
+  unreachable?: { method: HttpMethod; path: string; where: string; reason: string }[];
   nodes: GraphNode[];
   edges: GraphEdge[];
   warnings: string[];

@@ -87,11 +87,21 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
 6 endpoints correctly reported as unused by the UI.
 - **M4:** field lineage — getters/setters, record accessors and MapStruct `@Mapping` to link DTO fields to entity fields.
 - **M5:** impact analysis plus a GitHub Action that flags contract drift in PRs.
-- **M6:** more backends — Express/Nest (route files) and Django REST (urls.py + views), so JS-only and Python stacks work.
+- **M6 (done, v0.4):** Express and Django/DRF backends producing the same graph as Spring, so `trace`, `flow`, `calls`
+  and the MCP tools work unchanged. Mixed repos (frontend + backend in one folder) indexed as both, with server files kept
+  out of the frontend index. Unreachable routes (unmounted routers, never-included urls.py) recorded in `graph.unreachable`
+  and used to explain frontend misses. Verified on real repos: found an unmounted auth router and an unprotected
+  `POST /api/books` (Express + Mongoose), a never-included `jobs/urls.py` behind 3 of 6 failing frontend calls (Next.js +
+  DRF), and 7 broken `require()` paths (Express + Sequelize).
+- **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).
 
 ## Known limits
+- Express: routes registered inside functions/loops, or with computed paths, aren't found; `app.use(fn())` factories
+  from other packages are shown as external middleware.
+- Django: class-based view internals beyond the method body (mixins' own queries) are inferred from `queryset` /
+  `serializer_class`; third-party URLconfs outside the built-in table are listed as warnings, not expanded.
 - Frontend: calls through generic wrappers (`request(method, url)` helpers defined in-house) are only found if
   they bottom out in HttpClient/axios/fetch *inside the same unit*; React Query `queryFn` inline lambdas are covered,
   custom fetch wrappers in another package are not. GraphQL / WebSocket not modeled.

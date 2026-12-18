@@ -83,11 +83,12 @@ type Part = { lit: string } | { v: string };
 const HTTP_VERBS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|docs|scripts|tools|public|static)\//;
 
-export async function indexFrontend(rootDir: string): Promise<FrontendIndex> {
+export async function indexFrontend(rootDir: string, opts: { exclude?: string[] } = {}): Promise<FrontendIndex> {
   const root = path.resolve(rootDir);
   const all = await listFiles(root);
   const warnings: string[] = [];
-  const srcFiles = all.filter((f) => /\.(ts|tsx|js|jsx|mjs)$/.test(f) && !SKIP_FILE.test(f) && !/\.config\.[jt]s$/.test(f));
+  const exclude = new Set(opts.exclude ?? []);
+  const srcFiles = all.filter((f) => /\.(ts|tsx|js|jsx|mjs)$/.test(f) && !SKIP_FILE.test(f) && !/\.config\.[jt]s$/.test(f) && !exclude.has(f));
 
   const env = await readDotEnv(root, all);
   const aliases = await readPathAliases(root);

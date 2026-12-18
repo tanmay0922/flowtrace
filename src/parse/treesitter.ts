@@ -4,13 +4,14 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 
 export type SyntaxNode = Parser.SyntaxNode;
-export type Lang = "java" | "typescript" | "tsx" | "javascript";
+export type Lang = "java" | "typescript" | "tsx" | "javascript" | "python";
 
 const WASM: Record<Lang, string> = {
   java: "tree-sitter-wasms/out/tree-sitter-java.wasm",
   typescript: "tree-sitter-wasms/out/tree-sitter-typescript.wasm",
   tsx: "tree-sitter-wasms/out/tree-sitter-tsx.wasm",
   javascript: "tree-sitter-wasms/out/tree-sitter-javascript.wasm",
+  python: "tree-sitter-wasms/out/tree-sitter-python.wasm",
 };
 
 let initialized: Promise<void> | null = null;

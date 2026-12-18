@@ -1,0 +1,1 @@
+{ "name": "express-api", "main": "server.js", "dependencies": { "express": "^4.19.0", "mongoose": "^8.0.0", "pg": "^8.11.0", "cors": "^2.8.5" } }

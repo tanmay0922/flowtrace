@@ -1,7 +1,7 @@
 {
   "name": "flowtrace",
-  "version": "0.3.0",
-  "description": "Trace how a frontend screen talks to the backend: component \u2192 API call \u2192 endpoint \u2192 service \u2192 repository \u2192 table.",
+  "version": "0.4.0",
+  "description": "Trace how a frontend talks to its backend: component \u2192 API call \u2192 endpoint \u2192 services \u2192 tables. Spring Boot, Express, Django.",
   "main": "dist/index.js",
   "scripts": {
     "build": "tsc",

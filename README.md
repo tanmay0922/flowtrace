@@ -2,7 +2,7 @@
 
 See how your frontend actually talks to your backend.
 
-Point flowtrace at your frontend and your Spring Boot backend and ask "how does this screen get its data?"
+Point flowtrace at your frontend and your backend (Spring Boot, Express or Django) and ask "how does this screen get its data?"
 It answers from static analysis, not guesswork: component → service/hook → HTTP call → endpoint →
 controller → service → repository → table, with file:line for every hop and a Mermaid sequence diagram.
 
@@ -43,7 +43,7 @@ GET /petclinic/api/owners/{ownerId}   [openapi, confidence 0.85]
       id, firstName:first_name, lastName:last_name, address, city, telephone, pets:OneToMany → Pet
 ```
 
-## What it understands (v0.3)
+## What it understands (v0.4)
 
 **Frontend**
 - Angular `HttpClient` (`inject(HttpClient)` or constructor injection), axios (incl. `axios.create({ baseURL })`
@@ -53,7 +53,28 @@ GET /petclinic/api/owners/{ownerId}   [openapi, confidence 0.85]
 - Component → service / hook / api-module call graph, `tsconfig` path aliases (`@/…`)
 - React components detected by JSX, so Next.js pages in plain `.js` files count
 
-**Backend**
+**Backends:** Spring Boot, Express / Node, Django / DRF — auto-detected. A repo with both a frontend and a backend
+(e.g. React + Express) is indexed as both.
+
+**Express / Node**
+- `express()` apps and `Router()`s mounted across files (`require` and ESM `import`), `router.route().get().put()` chains
+- Middleware in order: `app.use(cors())`, `router.use(protect)` (guards only what's mounted after it), per-route
+  `protect, admin`, express-validator checks, exported `[validate, handler]` arrays
+- Data access: Mongoose and Sequelize models (with fields), Prisma, raw SQL in `pool.query()`
+- Broken wiring: routers never mounted, `require()`s of files that don't exist
+
+**Django / DRF**
+- `ROOT_URLCONF` → `path()` / `re_path()` / `include()` trees; `DefaultRouter` + `ModelViewSet` / mixins / `@action`;
+  generic views (`ListCreateAPIView`…), `APIView`, `@api_view` functions
+- Models → tables (`app_model`, `Meta.db_table`, FK `_id`, abstract parents, `AUTH_USER_MODEL`), serializer fields,
+  reads vs writes per action, `permission_classes` + `DEFAULT_PERMISSION_CLASSES`
+- Known third-party URLconfs expanded (`dj_rest_auth`, allauth, djoser, DRF auth)
+- Broken wiring: `urls.py` modules that are never `include()`d
+
+**Drift explanations:** when a frontend call hits nothing, flowtrace says why — wrong HTTP method, a matching route
+that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listings"`).
+
+**Spring Boot**
 
 - `@GetMapping` / `@PostMapping` / `@RequestMapping` (incl. `method=`), class prefixes, `${placeholders}`
 - API-first projects where controllers implement **OpenAPI-generated** interfaces (`operationId` → method)
@@ -72,8 +93,9 @@ GET /petclinic/api/owners/{ownerId}   [openapi, confidence 0.85]
 ```bash
 npm install && npm run build
 
-node dist/cli.js index ../my-backend                      # Spring Boot (auto-detected)
-node dist/cli.js index ../my-frontend                     # Angular / React / TS (auto-detected)
+node dist/cli.js index ../my-backend                      # Spring Boot / Express / Django (auto-detected)
+node dist/cli.js index ../my-frontend                     # Angular / React / Next / TS (auto-detected)
+node dist/cli.js index ../my-fullstack-repo               # both sides in one repo → index both
 
 node dist/cli.js flow  ../my-frontend ../my-backend OrderPage           # full round trip
 node dist/cli.js flow  ../my-frontend ../my-backend OrderPage --mermaid # as a diagram

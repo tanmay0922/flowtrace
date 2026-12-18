@@ -4,7 +4,7 @@
  */
 import type { FlowGraph, Endpoint } from "../graph/types.js";
 import type { ApiCall, FrontendIndex, Unit } from "../indexers/frontend.js";
-import { matchEndpoint, traceEndpoint, type Trace } from "./backend.js";
+import { matchEndpoint, normalizeUrl, traceEndpoint, type Trace } from "./backend.js";
 
 export interface CallLink {
   call: ApiCall;
@@ -25,7 +25,7 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
       const note = anyMethod.length
         ? `path exists but not for ${call.method} (backend has ${[...new Set(anyMethod.map((m) => m.endpoint.method))].join(", ")})`
         : call.unresolved.length ? `base URL not resolved (${call.unresolved.join(", ")})` : "no backend route with this path";
-      return { call, score: 0, status: "unmatched", note };
+      return { call, score: 0, status: "unmatched", note: explainMiss(call, be) ?? note };
     }
     const [best, ...rest] = ms;
     const ties = rest.filter((r) => r.score === best.score && r.endpoint.path !== best.endpoint.path);
@@ -38,10 +38,55 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
   });
 }
 
-/** Backend endpoints no call in this frontend reaches. */
+/** Backend endpoints no call in this frontend reaches (library routes like allauth's are left out). */
 export function unusedEndpoints(links: CallLink[], be: FlowGraph): Endpoint[] {
   const used = new Set(links.filter((l) => l.endpoint).map((l) => l.endpoint!.id));
-  return be.endpoints.filter((e) => !used.has(e.id) && e.method !== "ANY");
+  return be.endpoints.filter((e) => !used.has(e.id) && e.method !== "ANY" && e.source !== "library");
+}
+
+/**
+ * Why didn't this call match? Two useful answers:
+ *  1. it matches a route that exists in code but isn't wired up (router never mounted / urls.py never included);
+ *  2. it's one renamed segment away from a real route ("jobs" vs "job-listings").
+ */
+export function explainMiss(call: ApiCall, be: FlowGraph): string | undefined {
+  const segs = normalizeUrl(call.url);
+  const sameSegs = (routePath: string, allowOneRename: boolean): string | undefined => {
+    const r = routePath.split("/").filter(Boolean).map((x) => (/^\{.+\}$/.test(x) ? "*" : x));
+    if (r.length > segs.length || !r.length) return;
+    const tail = segs.slice(segs.length - r.length);
+    let renamed: string | undefined;
+    let anchored = 0; // other segments that agree (a variable or an identical literal)
+    for (let i = 0; i < r.length; i++) {
+      if (r[i] === "*" || tail[i] === "*") { if (r[i] !== tail[i]) return; anchored++; continue; }
+      if (r[i] === tail[i]) { anchored++; continue; }
+      if (!allowOneRename || renamed || !similar(r[i], tail[i])) return;
+      renamed = `"${tail[i]}" vs "${r[i]}"`;
+    }
+    // a rename suggestion needs something else to agree, or it's just a guess
+    if (renamed && anchored === 0) return;
+    return renamed ?? "exact";
+  };
+  const method = call.method === "UNKNOWN" ? undefined : call.method;
+  for (const u of be.unreachable ?? []) {
+    if (method && u.method !== method && u.method !== "ANY") continue;
+    if (sameSegs(u.path, false) === "exact") return `a matching route ${u.method} …${u.path} exists in ${u.where}, but ${u.reason} — so it's never served`;
+  }
+  const candidates = [...be.endpoints.map((e) => ({ m: e.method, p: e.path, where: "" })), ...(be.unreachable ?? []).map((u) => ({ m: u.method, p: u.path, where: ` in ${u.where} (${u.reason})` }))];
+  for (const c of candidates) {
+    if (method && c.m !== method && c.m !== "ANY") continue;
+    const r = sameSegs(c.p, true);
+    if (r && r !== "exact") return `no route with this path; closest is ${c.m} ${c.p}${c.where} — ${r}`;
+  }
+  return;
+}
+
+/** "jobs" ~ "job-listings", "user" ~ "users": share a 3+ char stem. */
+function similar(a: string, b: string): boolean {
+  const stem = (x: string) => x.toLowerCase().replace(/[-_]/g, "").replace(/s$/, "");
+  const [x, y] = [stem(a), stem(b)];
+  if (x.length < 3 || y.length < 3) return false;
+  return x.startsWith(y.slice(0, 3)) && (x.includes(y) || y.includes(x) || x.slice(0, 3) === y.slice(0, 3));
 }
 
 /* ------------------------------------------------------------------ */
@@ -131,12 +176,13 @@ export function renderFlowText(flow: Flow, opts: { backend?: boolean } = {}): st
       const flag = link.status === "ambiguous" ? `  ⚠ ambiguous, also: ${link.alternatives!.join(" | ")}` : link.note ? `  (${link.note})` : "";
       out.push(`${pad}    ⇒ ${link.endpoint.id}  match ${link.score.toFixed(2)}${flag}`);
       if (!showBackend || !trace) continue;
+      if (trace.external.length) out.push(`${pad}      before: ${trace.external.join(", ")}`);
       for (const s of trace.steps) {
         const q = s.edge && s.edge.confidence < 0.8 ? " (?)" : "";
         out.push(`${pad}      ${"  ".repeat(s.depth)}→ ${s.role ? `[${s.role}] ` : ""}${s.node.name}${q}`);
       }
       const ret = trace.dtos.find((d) => d.kind === "returns");
-      if (trace.entities.length) out.push(`${pad}      tables: ${trace.entities.map((e) => e.table).filter(Boolean).join(", ")}`);
+      if (trace.entities.length) out.push(`${pad}      tables: ${trace.entities.map((e) => `${e.table}${e.ops ? ` (${e.ops.join("/")})` : ""}`).filter(Boolean).join(", ")}`);
       if (ret) out.push(`${pad}      returns: ${ret.node.name}${dtoFields(ret.node.data)}`);
     }
   }
@@ -184,10 +230,12 @@ export function renderFlowMermaid(flow: Flow): string {
   return [...head, ...body].join("\n");
 }
 
-export function renderLinks(links: CallLink[], unused: Endpoint[]): string {
+export function renderLinks(all: CallLink[], unused: Endpoint[], opts: { onlyProblems?: boolean } = {}): string {
   const out: string[] = [];
-  const ok = links.filter((l) => l.status === "matched").length;
-  out.push(`${links.length} frontend calls: ${ok} matched, ${links.filter((l) => l.status === "ambiguous").length} ambiguous, ${links.filter((l) => l.status === "unmatched").length} unmatched\n`);
+  const ok = all.filter((l) => l.status === "matched").length;
+  out.push(`${all.length} frontend calls: ${ok} matched, ${all.filter((l) => l.status === "ambiguous").length} ambiguous, ${all.filter((l) => l.status === "unmatched").length} unmatched\n`);
+  const links = opts.onlyProblems ? all.filter((l) => l.status !== "matched") : all;
+  if (opts.onlyProblems && !links.length) out.push("No problems: every call reaches a backend route.");
   for (const l of links) {
     const mark = l.status === "matched" ? "✓" : l.status === "ambiguous" ? "⚠" : "✗";
     const target = l.endpoint ? `${l.endpoint.id} → ${l.endpoint.handler?.className}.${l.endpoint.handler?.method}` : l.note;

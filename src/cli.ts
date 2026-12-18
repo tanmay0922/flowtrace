@@ -1,44 +1,36 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { indexSpringBackend } from "./indexers/spring.js";
-import { loadGraph, saveGraph } from "./graph/store.js";
+import { loadGraph } from "./graph/store.js";
 import { matchEndpoint, traceEndpoint, renderTraceText, renderTraceMermaid } from "./trace/backend.js";
-import { indexFrontend } from "./indexers/frontend.js";
-import { detectSide } from "./indexers/detect.js";
-import { loadFrontend, saveFrontend } from "./graph/store.js";
+import { indexProject } from "./indexers/project.js";
+import { loadFrontend } from "./graph/store.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText, renderFlowMermaid } from "./trace/flow.js";
 
 const program = new Command();
-program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.3.0");
+program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.4.0");
 
 program
   .command("index")
-  .argument("<project>", "path to a Spring Boot backend or a JS/TS frontend")
+  .argument("<project>", "path to a backend (Spring Boot / Express / Django), a frontend, or a repo with both")
   .description("Parse a project and write its index to <project>/.flowtrace/")
-  .action(async (backend: string) => {
+  .action(async (project: string) => {
     const t0 = Date.now();
-    if (detectSide(backend) === "frontend") {
-      const ix = await indexFrontend(backend);
-      const file = await saveFrontend(ix);
-      console.log(`Indexed frontend ${ix.root} in ${Date.now() - t0} ms  [${ix.framework.join(", ") || "plain js/ts"}]`);
-      console.log(`  api calls: ${ix.apiCalls.length}  units: ${ix.units.length} (${ix.units.filter((u) => u.kind === "component").length} components)`);
-      for (const [k, v] of Object.entries(ix.env)) console.log(`  base url: ${k} = ${v}`);
-      for (const w of ix.warnings.slice(0, 15)) console.log(`  warning: ${w}`);
-      console.log(`  → ${file}`);
-      return;
+    const res = await indexProject(project);
+    console.log(`Indexed ${project} in ${Date.now() - t0} ms`);
+    if (res.backend) {
+      const g = res.backend;
+      const bySource = g.endpoints.reduce<Record<string, number>>((a, e) => ((a[e.source] = (a[e.source] ?? 0) + 1), a), {});
+      console.log(`  backend [${g.framework}]: ${g.endpoints.length} endpoints ${JSON.stringify(bySource)}, ${g.nodes.filter((n) => n.kind === "table").length} tables`);
+      for (const w of g.warnings.slice(0, 20)) console.log(`    ⚠ ${w}`);
+      if (g.warnings.length > 20) console.log(`    … ${g.warnings.length - 20} more in graph.json`);
     }
-    const g = await indexSpringBackend(backend);
-    const file = await saveGraph(g);
-    const bySource = g.endpoints.reduce<Record<string, number>>((a, e) => ((a[e.source] = (a[e.source] ?? 0) + 1), a), {});
-    console.log(`Indexed ${g.root} in ${Date.now() - t0} ms`);
-    console.log(`  endpoints: ${g.endpoints.length}  ${JSON.stringify(bySource)}`);
-    console.log(`  nodes: ${g.nodes.length}  edges: ${g.edges.length}`);
-    if (g.warnings.length) {
-      console.log(`  warnings (${g.warnings.length}):`);
-      for (const w of g.warnings.slice(0, 15)) console.log(`    - ${w}`);
-      if (g.warnings.length > 15) console.log(`    … ${g.warnings.length - 15} more in graph.json`);
+    if (res.frontend) {
+      const ix = res.frontend;
+      console.log(`  frontend [${ix.framework.join(", ") || "js/ts"}]: ${ix.apiCalls.length} api calls, ${ix.units.filter((u) => u.kind === "component").length} components`);
+      for (const [k, v] of Object.entries(ix.env)) console.log(`    base url: ${k} = ${v}`);
+      for (const w of ix.warnings.slice(0, 10)) console.log(`    ⚠ ${w}`);
     }
-    console.log(`  → ${file}`);
+    for (const f of res.files) console.log(`  → ${f}`);
   });
 
 program
@@ -92,10 +84,8 @@ program
   .description("Every frontend API call and the backend endpoint it hits; plus endpoints no one calls")
   .action(async (frontend: string, backend: string, opts: { unmatched?: boolean }) => {
     const [fe, be] = await Promise.all([loadFrontend(frontend), loadGraph(backend)]);
-    let links = linkCalls(fe, be);
-    const unused = unusedEndpoints(links, be);
-    if (opts.unmatched) links = links.filter((l) => l.status !== "matched");
-    console.log(renderLinks(links, unused));
+    const links = linkCalls(fe, be);
+    console.log(renderLinks(links, unusedEndpoints(links, be), { onlyProblems: opts.unmatched }));
   });
 
 program
