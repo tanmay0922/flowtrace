@@ -1,5 +1,5 @@
 {
-  "name": "flowtrace",
+  "name": "flowtrace-vscode",
   "displayName": "flowtrace — frontend ↔ backend flows",
   "description": "See how each screen reaches the database: component → API call → endpoint → service → table. Diagrams, CodeLens and drift warnings for Spring Boot, Express and Django with React, Angular and Next.js.",
   "version": "0.1.0",
