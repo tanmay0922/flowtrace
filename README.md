@@ -64,6 +64,27 @@ OwnerDetailComponent  [component]  owner-detail/owner-detail.component.ts:19
 
 Add `--mermaid` to get the same flow as a sequence diagram.
 
+## Diagrams
+
+```bash
+npx -y github:tanmay0922/flowtrace diagram ./my-app             # → flowtrace-my-app.html
+npx -y github:tanmay0922/flowtrace diagram ./my-app -o ARCHITECTURE.md   # Mermaid markdown, renders on GitHub
+```
+
+One self-contained page you can open or share:
+
+- **App map:** every screen → the endpoints it calls → the tables they read (dotted) and write (thick). Frontend calls with
+  no backend route and routes that exist but aren't wired up show in red; endpoints no screen calls are greyed out.
+- **Screens:** a sequence diagram per component, through middleware and services, down to the database.
+- **Endpoints:** a sequence diagram per route, with its tables and the screens that call it.
+- **Problems:** the same list `flowtrace check` fails on.
+
+Drag to pan, scroll to zoom, and "Copy Mermaid" pastes any diagram into your docs.
+
+![App map: the job board before its fix, with three calls hitting no backend route and an un-included urls.py in red](docs/diagram-map.png)
+
+![Sequence diagram for a screen: component → service → controller → mapper → service → repository → database](docs/diagram-screen.png)
+
 ## What it understands
 
 **Frontend**
@@ -117,6 +138,7 @@ that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listi
 | `flow <frontend> [backend] <start>` | Round trip from a component, hook, function, file or `file:line`. `--mermaid`, `--no-backend` |
 | `trace <backend> <url> [-m METHOD]` | One endpoint: middleware, call chain, tables read and written, request/response fields. `--mermaid` |
 | `endpoints <backend> [-f text]` | List every route with its handler |
+| `diagram <project> [backend] [-o file]` | Interactive HTML page (or `.md`) with the app map and a sequence diagram per screen and endpoint |
 | `index <project>` | Write the graph to `<project>/.flowtrace/` (other commands index on the fly; `--cached` reuses it) |
 
 ## Use it in CI
@@ -147,14 +169,14 @@ claude mcp add flowtrace -- npx -y -p github:tanmay0922/flowtrace flowtrace-mcp
 Then ask: *"Using flowtrace on ~/code/my-app, explain how the order page loads and saves data."* The agent gets the
 real graph instead of guessing from file names.
 
-Tools: `trace_flow`, `list_api_calls`, `trace_endpoint`, `list_endpoints`, `find_endpoint`, `index_backend`, `index_frontend`.
+Tools: `trace_flow`, `list_api_calls`, `render_diagram`, `trace_endpoint`, `list_endpoints`, `find_endpoint`, `index_backend`, `index_frontend`.
 
 ## Develop
 
 ```bash
 git clone https://github.com/tanmay0922/flowtrace && cd flowtrace
 npm install                  # also builds dist/
-npm test                     # 22 tests: Spring, Express, Django, React fixtures + an MCP round trip
+npm test                     # 27 tests: Spring, Express, Django, React fixtures, diagrams, MCP round trip
 npm run dev -- flow test/fixtures/shop-web test/fixtures/shop OrdersList
 ```
 

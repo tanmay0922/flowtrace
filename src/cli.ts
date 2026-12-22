@@ -1,15 +1,19 @@
 #!/usr/bin/env node
 import { Command } from "commander";
 import { loadGraph } from "./graph/store.js";
-import { matchEndpoint, traceEndpoint, renderTraceText, renderTraceMermaid } from "./trace/backend.js";
+import { matchEndpoint, traceEndpoint, renderTraceText } from "./trace/backend.js";
+import { endpointSequence, flowSequence, buildDiagramModel } from "./render/mermaid.js";
+import { renderDiagramHtml, renderDiagramMarkdown } from "./render/html.js";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import { indexProject } from "./indexers/project.js";
 import { loadFrontend } from "./graph/store.js";
 import type { FlowGraph } from "./graph/types.js";
 import type { FrontendIndex } from "./indexers/frontend.js";
-import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText, renderFlowMermaid } from "./trace/flow.js";
+import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "./trace/flow.js";
 
 const program = new Command();
-program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.5.0");
+program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.6.0");
 
 program
   .command("index")
@@ -78,7 +82,7 @@ program
       console.log(`(also matches ${rest.filter((r) => r.score === best.score).map((r) => r.endpoint.method).join(", ")} — pass --method)\n`);
     }
     const t = traceEndpoint(g, best.endpoint.id);
-    console.log(opts.mermaid ? renderTraceMermaid(t) : renderTraceText(t));
+    console.log(opts.mermaid ? endpointSequence(t) : renderTraceText(t));
   });
 
 /* ---------- loading: index fresh by default (fast), or reuse .flowtrace/ with --cached ---------- */
@@ -135,7 +139,7 @@ program
     const [backendDir, start] = third === undefined ? [undefined, second] : [second, third];
     const [fe, be] = await pair(frontend, backendDir, opts.cached);
     const flow = traceFlow(fe, be, start);
-    console.log(opts.mermaid ? renderFlowMermaid(flow) : renderFlowText(flow, { backend: opts.backend }));
+    console.log(opts.mermaid ? flowSequence(flow) : renderFlowText(flow, { backend: opts.backend }));
   });
 
 program
@@ -166,6 +170,24 @@ program
       console.log(ok ? "  ✓ no problems" : `  ${wiring.length + drift.length} problem(s)`);
     }
     if (!ok && !opts.warnOnly) process.exitCode = 1;
+  });
+
+program
+  .command("diagram")
+  .argument("<project>", "frontend path, backend path, or a repo with both")
+  .argument("[backend]", "backend path, if the frontend lives in a different repo")
+  .option("-o, --out <file>", "output file: .html (interactive page) or .md (Mermaid markdown for GitHub)")
+  .description("Write diagrams: an app map (screens → endpoints → tables) plus a sequence diagram per screen and endpoint")
+  .action(async (project: string, backend: string | undefined, opts: { out?: string }) => {
+    const res = backend ? { frontend: await frontendOf(project), backend: await backendOf(backend) } : await indexProject(project);
+    if (!res.backend && !res.frontend) throw new Error(`Nothing to draw in ${project}`);
+    const name = path.basename(path.resolve(project));
+    const model = buildDiagramModel(name, res.frontend, res.backend);
+    const out = opts.out ?? `flowtrace-${name.replace(/[^\w.-]+/g, "-").replace(/^-+/, "")}.html`;
+    const md = /\.(md|markdown)$/i.test(out);
+    await writeFile(out, md ? renderDiagramMarkdown(model) : renderDiagramHtml(model));
+    console.log(`Wrote ${out}: app map, ${model.screens.length} screen diagrams, ${model.endpoints.length} endpoint diagrams, ${model.problems.length} problem(s)`);
+    if (!md) console.log(`Open it in a browser (diagrams load Mermaid from cdn.jsdelivr.net).`);
   });
 
 program.parseAsync().catch((e) => { console.error(e.message); process.exit(1); });

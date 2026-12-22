@@ -96,6 +96,11 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
 - **v0.5 (done):** `check` CI gate (exit 1 on drift / broken wiring, `--json`), one-path commands for repos with both
   sides, index-on-demand (`--cached` to reuse), installable from GitHub (`npx github:tanmay0922/flowtrace`, plus a
   `flowtrace-mcp` bin), GitHub Actions CI. Used to find and fix real bugs in three personal repos.
+- **v0.6 (done):** `flowtrace diagram`: self-contained HTML (Mermaid via CDN, pan/zoom, copy source) or Markdown with
+  an app map (screens → endpoints → tables, drift/unreachable in red) and per-screen / per-endpoint sequence diagrams.
+  Sequences model the request as a pipeline (middleware → handler) with table access drawn from the exact step to a
+  Database participant; Spring Data read/write inferred from repository method names. `render_diagram` MCP tool.
+  Every diagram for 5 projects (99 diagrams) verified to render in headless Chrome.
 - **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services; field lineage.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).

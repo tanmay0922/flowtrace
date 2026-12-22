@@ -157,7 +157,7 @@ export function renderTraceText(t: Trace): string {
     lines.push("  data touched:");
     for (const en of t.entities) {
       const ops = en.ops ? `  [${en.ops.join(", ")}]` : "";
-      const how = { sql: "raw SQL", mongoose: "Mongoose", sequelize: "Sequelize", prisma: "Prisma", django: "Django ORM", library: "via library" }[en.via ?? "sql"] ?? en.via;
+      const how = { sql: "raw SQL", mongoose: "Mongoose", sequelize: "Sequelize", prisma: "Prisma", django: "Django ORM", library: "via library", jpa: "JPA" }[en.via ?? "sql"] ?? en.via;
       const label = en.entity === "(SQL)" ? `table ${en.table} (${how})` : `${en.entity} → table ${en.table ?? "?"}`;
       lines.push(`    ${label}${ops}${en.confidence < 0.8 ? `  (? ${en.confidence})` : ""}`);
       if (en.columns) lines.push(`      ${Object.entries(en.columns).map(([f, c]) => (f === c ? f : `${f}:${c}`)).join(", ")}`);
@@ -173,29 +173,3 @@ function fieldsHint(n: { data?: Record<string, unknown> }): string {
   return `  { ${keys.slice(0, 8).join(", ")}${keys.length > 8 ? ", …" : ""} }${n.data?.generated ? "  (generated from OpenAPI)" : ""}`;
 }
 
-export function renderTraceMermaid(t: Trace): string {
-  const parts = new Map<string, string>(); // class -> alias
-  const alias = (cls: string) => {
-    if (!parts.has(cls)) parts.set(cls, `P${parts.size}`);
-    return parts.get(cls)!;
-  };
-  const lines = ["sequenceDiagram", "  autonumber", "  participant FE as Frontend"];
-  const body: string[] = [];
-  const stack: string[] = [];
-  const firstCls = (t.steps[0]?.node.data?.className as string) ?? "Controller";
-  body.push(`  FE->>${alias(firstCls)}: ${t.endpoint.method} ${t.endpoint.path}`);
-  for (let i = 1; i < t.steps.length; i++) {
-    const s = t.steps[i];
-    const parent = t.steps.slice(0, i).reverse().find((x) => x.depth === s.depth - 1);
-    const from = (parent?.node.data?.className as string) ?? firstCls;
-    const to = (s.node.data?.className as string) ?? s.node.name.split(".")[0];
-    const q = s.edge && s.edge.confidence < 0.8 ? " (?)" : "";
-    body.push(`  ${alias(from)}->>${alias(to)}: ${s.node.name.split(".").pop()}()${q}`);
-  }
-  for (const en of t.entities) if (en.table) body.push(`  Note over ${alias(firstCls)}: touches table ${en.table}`);
-  const ret = t.dtos.find((d) => d.kind === "returns");
-  body.push(`  ${alias(firstCls)}-->>FE: ${ret ? ret.node.name : "response"}`);
-  void stack;
-  for (const [cls, a] of parts) lines.push(`  participant ${a} as ${cls}`);
-  return [...lines, ...body].join("\n");
-}

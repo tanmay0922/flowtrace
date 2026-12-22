@@ -55,7 +55,8 @@ export async function indexSpringBackend(rootDir: string): Promise<FlowGraph> {
       data: { fqn: c.fqn, kind: c.kind, role: model.role(c), profiles: model.profiles(c),
         generatedImpl: model.isGeneratedImpl(c) || undefined } });
     for (const m of c.methods) {
-      const sql = model.sqlOf(m);
+      const fromSql = model.sqlOf(m);
+      const sql = fromSql.length ? fromSql : model.repoOps(c, m.name);
       addNode({ id: methodId(c, m.name, m.params.length), kind: "method", name: `${c.name}.${m.name}`, loc: { file: c.file, line: m.line },
         data: { className: c.name, returnType: m.returnType, params: m.params.map((p) => `${p.type} ${p.name}`), sql: sql.length ? sql : undefined } });
     }
@@ -72,7 +73,7 @@ export async function indexSpringBackend(rootDir: string): Promise<FlowGraph> {
           seen.add(key);
           // Ensure a target node exists even for generated / bodiless methods.
           addNode({ id: t.id, kind: "method", name: `${t.cls.name}.${inv.name}`, loc: { file: t.cls.file, line: t.line ?? t.cls.line },
-            data: { className: t.cls.name, declaredOnly: t.line === undefined || undefined } });
+            data: { className: t.cls.name, declaredOnly: t.line === undefined || undefined, sql: model.repoOps(t.cls, inv.name).length ? model.repoOps(t.cls, inv.name) : undefined } });
           edges.push({ from: methodId(c, m.name, m.params.length), to: t.id, kind: "calls", confidence: t.confidence, via: t.via });
         }
       }
@@ -385,6 +386,19 @@ class Model {
 
   byName(n: string): JavaClass[] { return this.bySimple.get(baseType(n)) ?? []; }
   all(): JavaClass[] { return this.classes; }
+
+  /**
+   * Spring Data / repository methods: which table, read or write, from the method name
+   * (save/delete/update… write; find/get/count/exists… read).
+   */
+  repoOps(c: JavaClass, name: string): { table: string; op: "read" | "write"; via: string }[] {
+    if (this.role(c) !== "repository") return [];
+    const ent = this.entityOfRepository(c);
+    if (!ent) return [];
+    const op = /^(save|delete|remove|update|insert|persist|merge|create|flush|deleteAll|saveAll|saveAndFlush)/.test(name) ? "write"
+      : /^(find|get|read|query|search|count|exists|load|stream|list|fetch)/.test(name) ? "read" : undefined;
+    return op ? [{ table: this.tableOf(ent.cls).name, op, via: "jpa" }] : [];
+  }
 
   /** Tables a method touches through SQL strings or @Query (JPQL entity names mapped to tables). */
   sqlOf(m: JavaMethod): SqlUse[] {

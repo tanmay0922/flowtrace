@@ -14,13 +14,17 @@ import { z } from "zod";
 import { indexBackend } from "../indexers/project.js";
 import { detectProject } from "../indexers/detect.js";
 import { loadGraph, saveGraph } from "../graph/store.js";
-import { matchEndpoint, traceEndpoint, renderTraceText, renderTraceMermaid } from "../trace/backend.js";
+import { matchEndpoint, traceEndpoint, renderTraceText } from "../trace/backend.js";
+import { endpointSequence, flowSequence, buildDiagramModel } from "../render/mermaid.js";
+import { renderDiagramHtml } from "../render/html.js";
+import { writeFile } from "node:fs/promises";
+import path from "node:path";
 import type { FlowGraph } from "../graph/types.js";
 import { indexFrontend, type FrontendIndex } from "../indexers/frontend.js";
 import { loadFrontend, saveFrontend } from "../graph/store.js";
-import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText, renderFlowMermaid } from "../trace/flow.js";
+import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "../trace/flow.js";
 
-const server = new McpServer({ name: "flowtrace", version: "0.5.0" });
+const server = new McpServer({ name: "flowtrace", version: "0.6.0" });
 
 const cache = new Map<string, FlowGraph>();
 async function graphFor(backend: string): Promise<FlowGraph> {
@@ -99,7 +103,7 @@ server.registerTool(
     const f = format ?? "both";
     const parts: string[] = [];
     if (f !== "mermaid") parts.push(renderTraceText(t));
-    if (f !== "text") parts.push("```mermaid\n" + renderTraceMermaid(t) + "\n```");
+    if (f !== "text") parts.push("```mermaid\n" + endpointSequence(t) + "\n```");
     parts.push("Lines marked (?) are lower-confidence guesses; say so when explaining them.");
     return text(parts.join("\n\n"));
   },
@@ -167,9 +171,30 @@ server.registerTool(
     const f = format ?? "both";
     const parts: string[] = [];
     if (f !== "mermaid") parts.push(renderFlowText(flow));
-    if (f !== "text") parts.push("```mermaid\n" + renderFlowMermaid(flow) + "\n```");
+    if (f !== "text") parts.push("```mermaid\n" + flowSequence(flow) + "\n```");
     parts.push("⚠ / ✗ / (?) mark uncertain or missing links; mention them when explaining.");
     return text(parts.join("\n\n"));
+  },
+);
+
+server.registerTool(
+  "render_diagram",
+  {
+    description: "Write an interactive HTML page of diagrams for a project (app map of screens → endpoints → tables with problems in red, plus a sequence diagram per screen and per endpoint) and return its path and the app-map Mermaid source. Give the user the path to open.",
+    inputSchema: {
+      frontend: z.string().optional().describe("Frontend project root (omit for a backend-only project)"),
+      backend: z.string().optional().describe("Backend project root (omit for a frontend-only project; same path for a repo with both)"),
+      out: z.string().optional().describe("Absolute output path; defaults to <project>/flowtrace-diagram.html"),
+    },
+  },
+  async ({ frontend, backend, out }) => {
+    const root = frontend ?? backend;
+    if (!root) return text("Pass frontend and/or backend.");
+    const [fe, be] = await Promise.all([frontend ? frontendFor(frontend) : undefined, backend ? graphFor(backend) : undefined]);
+    const model = buildDiagramModel(path.basename(path.resolve(root)), fe, be);
+    const file = out ?? path.join(path.resolve(root), "flowtrace-diagram.html");
+    await writeFile(file, renderDiagramHtml(model));
+    return text(`Wrote ${file} (${model.screens.length} screens, ${model.endpoints.length} endpoints, ${model.problems.length} problems).\n\nApp map:\n\`\`\`mermaid\n${model.map}\n\`\`\``);
   },
 );
 

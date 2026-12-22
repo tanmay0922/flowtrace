@@ -4,7 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { indexFrontend } from "../src/indexers/frontend.js";
 import { indexSpringBackend } from "../src/indexers/spring.js";
-import { linkCalls, traceFlow, unusedEndpoints, renderFlowMermaid } from "../src/trace/flow.js";
+import { linkCalls, traceFlow, unusedEndpoints } from "../src/trace/flow.js";
+import { flowSequence } from "../src/render/mermaid.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const web = path.join(here, "fixtures", "shop-web");
@@ -46,7 +47,7 @@ test("flow: component → hook → api module → endpoint → service → table
 
   const page = traceFlow(fe, be, "src/pages/OrderPage.tsx");
   assert.equal(page.nodes.filter((n) => n.calls.some((c) => !c.link.endpoint)).length, 1, "refund is the one unmatched call");
-  assert.match(renderFlowMermaid(page), /has no backend match/);
+  assert.match(flowSequence(page), /has no backend match/);
 });
 
 test("matcher does not confuse method: GET on a POST-only path is unmatched with a reason", async () => {

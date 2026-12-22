@@ -18,7 +18,7 @@ test("MCP server: tools list and trace_endpoint over stdio", async () => {
   try {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((t) => t.name).sort(), [
-      "find_endpoint", "index_backend", "index_frontend", "list_api_calls", "list_endpoints", "trace_endpoint", "trace_flow",
+      "find_endpoint", "index_backend", "index_frontend", "list_api_calls", "list_endpoints", "render_diagram", "trace_endpoint", "trace_flow",
     ]);
 
     const res: any = await client.callTool({ name: "trace_endpoint", arguments: { backend: shop, url: "/orders/${id}", method: "GET", format: "both" } });

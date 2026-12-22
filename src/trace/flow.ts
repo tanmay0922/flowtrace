@@ -196,39 +196,6 @@ function dtoFields(d?: Record<string, unknown>): string {
   return ` { ${k.slice(0, 8).join(", ")}${k.length > 8 ? ", …" : ""} }`;
 }
 
-export function renderFlowMermaid(flow: Flow): string {
-  const alias = new Map<string, string>();
-  const p = (name: string) => { if (!alias.has(name)) alias.set(name, `P${alias.size}`); return alias.get(name)!; };
-  const body: string[] = [];
-  const unitLabel = (u: Unit) => u.owner ?? u.name;
-  const parentOf = (i: number) => flow.nodes.slice(0, i).reverse().find((x) => x.depth === flow.nodes[i].depth - 1);
-
-  flow.nodes.forEach((n, i) => {
-    const parent = parentOf(i);
-    if (parent && unitLabel(parent.unit) !== unitLabel(n.unit)) {
-      body.push(`  ${p(unitLabel(parent.unit))}->>${p(unitLabel(n.unit))}: ${n.unit.name.split(".").pop()}()`);
-    }
-    for (const { link, trace } of n.calls) {
-      const from = p(unitLabel(n.unit));
-      if (!link.endpoint || !trace) { body.push(`  Note over ${from}: ✗ ${link.call.method} ${link.call.url} has no backend match`); continue; }
-      const ctrl = (trace.steps[0]?.node.data?.className as string) ?? "Backend";
-      body.push(`  ${from}->>${p(ctrl)}: ${link.endpoint.method} ${link.endpoint.path}`);
-      for (let j = 1; j < trace.steps.length; j++) {
-        const s = trace.steps[j];
-        const par = trace.steps.slice(0, j).reverse().find((x) => x.depth === s.depth - 1);
-        const a = (par?.node.data?.className as string) ?? ctrl;
-        const b = (s.node.data?.className as string) ?? s.node.name.split(".")[0];
-        body.push(`  ${p(a)}->>${p(b)}: ${s.node.name.split(".").pop()}()`);
-      }
-      const tables = trace.entities.map((e) => e.table).filter(Boolean);
-      if (tables.length) body.push(`  Note over ${p(ctrl)}: tables: ${tables.join(", ")}`);
-      const ret = trace.dtos.find((d) => d.kind === "returns");
-      body.push(`  ${p(ctrl)}-->>${from}: ${ret?.node.name ?? "response"}`);
-    }
-  });
-  const head = ["sequenceDiagram", "  autonumber", ...[...alias].map(([n, a]) => `  participant ${a} as ${n}`)];
-  return [...head, ...body].join("\n");
-}
 
 export function renderLinks(all: CallLink[], unused: Endpoint[], opts: { onlyProblems?: boolean } = {}): string {
   const out: string[] = [];
