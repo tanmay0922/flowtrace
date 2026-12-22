@@ -21,8 +21,9 @@ that exist in code but are never wired up.
 
 The **flowtrace extension** puts all of this next to your code: an app map and sequence diagrams you can click
 through to the source, CodeLens above components, API calls and route handlers, and drift warnings in the Problems
-panel. See [vscode/README.md](vscode/README.md). Until it's on the Marketplace, install the `.vsix` from the
-[latest release](https://github.com/tanmay0922/flowtrace/releases) with **Extensions › … › Install from VSIX**.
+panel. See [vscode/README.md](vscode/README.md). Until it's on the Marketplace, every
+[CI run](https://github.com/tanmay0922/flowtrace/actions/workflows/ci.yml) builds the `.vsix` (Artifacts ›
+`flowtrace-vsix`); install it with **Extensions › ··· › Install from VSIX…**. It works in Cursor too.
 
 ## Quick start
 
