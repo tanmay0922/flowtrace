@@ -4,10 +4,12 @@ import { loadGraph } from "./graph/store.js";
 import { matchEndpoint, traceEndpoint, renderTraceText, renderTraceMermaid } from "./trace/backend.js";
 import { indexProject } from "./indexers/project.js";
 import { loadFrontend } from "./graph/store.js";
+import type { FlowGraph } from "./graph/types.js";
+import type { FrontendIndex } from "./indexers/frontend.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText, renderFlowMermaid } from "./trace/flow.js";
 
 const program = new Command();
-program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.4.0");
+program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.5.0");
 
 program
   .command("index")
@@ -35,10 +37,11 @@ program
 
 program
   .command("endpoints")
-  .argument("<backend>", "indexed project path")
+  .argument("<backend>", "backend project path")
   .option("-f, --filter <text>", "only paths/handlers containing text")
-  .action(async (backend: string, opts: { filter?: string }) => {
-    const g = await loadGraph(backend);
+  .option("--cached", "reuse the existing .flowtrace/ index")
+  .action(async (backend: string, opts: { filter?: string; cached?: boolean }) => {
+    const g = await backendOf(backend, opts.cached);
     const f = opts.filter?.toLowerCase();
     for (const e of g.endpoints) {
       const h = e.handler ? `${e.handler.className}.${e.handler.method}` : "?";
@@ -49,11 +52,12 @@ program
 
 program
   .command("match")
-  .argument("<backend>", "indexed project path")
+  .argument("<backend>", "backend project path")
   .argument("<url>", "URL as written in frontend code, e.g. '/api/owners/${id}'")
   .option("-m, --method <method>", "HTTP method")
-  .action(async (backend: string, url: string, opts: { method?: string }) => {
-    const g = await loadGraph(backend);
+  .option("--cached", "reuse the existing .flowtrace/ index")
+  .action(async (backend: string, url: string, opts: { method?: string; cached?: boolean }) => {
+    const g = await backendOf(backend, opts.cached);
     const ms = matchEndpoint(g, url, opts.method);
     if (!ms.length) return console.log("No matching endpoint.");
     for (const m of ms.slice(0, 5)) console.log(`${m.score.toFixed(2)}  ${m.endpoint.id}   (${m.reason})`);
@@ -61,12 +65,13 @@ program
 
 program
   .command("trace")
-  .argument("<backend>", "indexed project path")
+  .argument("<backend>", "backend project path")
   .argument("<url>", "endpoint path or frontend URL")
   .option("-m, --method <method>", "HTTP method", undefined)
   .option("--mermaid", "print a Mermaid sequence diagram")
-  .action(async (backend: string, url: string, opts: { method?: string; mermaid?: boolean }) => {
-    const g = await loadGraph(backend);
+  .option("--cached", "reuse the existing .flowtrace/ index")
+  .action(async (backend: string, url: string, opts: { method?: string; mermaid?: boolean; cached?: boolean }) => {
+    const g = await backendOf(backend, opts.cached);
     const [best, ...rest] = matchEndpoint(g, url, opts.method);
     if (!best) return console.log("No matching endpoint.");
     if (rest.length && rest[0].score === best.score && rest[0].endpoint.method !== best.endpoint.method) {
@@ -76,30 +81,91 @@ program
     console.log(opts.mermaid ? renderTraceMermaid(t) : renderTraceText(t));
   });
 
+/* ---------- loading: index fresh by default (fast), or reuse .flowtrace/ with --cached ---------- */
+
+async function backendOf(dir: string, cached?: boolean): Promise<FlowGraph> {
+  if (cached) { try { return await loadGraph(dir); } catch { /* fall through */ } }
+  const res = await indexProject(dir);
+  if (!res.backend) throw new Error(`No backend (Spring Boot / Express / Django) found in ${dir}`);
+  return res.backend;
+}
+
+async function frontendOf(dir: string, cached?: boolean): Promise<FrontendIndex> {
+  if (cached) { try { return await loadFrontend(dir); } catch { /* fall through */ } }
+  const res = await indexProject(dir);
+  if (!res.frontend) throw new Error(`No frontend (HTTP calls / components) found in ${dir}`);
+  return res.frontend;
+}
+
+/** One path = frontend and backend live in the same repo. */
+async function pair(a: string, b: string | undefined, cached?: boolean): Promise<[FrontendIndex, FlowGraph]> {
+  if (!b || b === a) {
+    if (cached) { try { return [await loadFrontend(a), await loadGraph(a)]; } catch { /* fall through */ } }
+    const res = await indexProject(a);
+    if (!res.frontend) throw new Error(`No frontend found in ${a}. Pass the backend as a second path: flowtrace <cmd> <frontend> <backend>`);
+    if (!res.backend) throw new Error(`No backend found in ${a}. Pass it as a second path: flowtrace <cmd> <frontend> <backend>`);
+    return [res.frontend, res.backend];
+  }
+  return Promise.all([frontendOf(a, cached), backendOf(b, cached)]);
+}
+
 program
   .command("calls")
-  .argument("<frontend>", "indexed frontend path")
-  .argument("<backend>", "indexed backend path")
+  .argument("<frontend>", "frontend path (or a repo with both sides)")
+  .argument("[backend]", "backend path, if it's a different repo")
   .option("--unmatched", "only show calls with no or ambiguous backend match")
+  .option("--cached", "reuse the existing .flowtrace/ index instead of re-indexing")
   .description("Every frontend API call and the backend endpoint it hits; plus endpoints no one calls")
-  .action(async (frontend: string, backend: string, opts: { unmatched?: boolean }) => {
-    const [fe, be] = await Promise.all([loadFrontend(frontend), loadGraph(backend)]);
+  .action(async (frontend: string, backend: string | undefined, opts: { unmatched?: boolean; cached?: boolean }) => {
+    const [fe, be] = await pair(frontend, backend, opts.cached);
     const links = linkCalls(fe, be);
     console.log(renderLinks(links, unusedEndpoints(links, be), { onlyProblems: opts.unmatched }));
   });
 
 program
   .command("flow")
-  .argument("<frontend>", "indexed frontend path")
-  .argument("<backend>", "indexed backend path")
-  .argument("<start>", "component / function / class name, file path, or file:line")
+  .argument("<frontend>", "frontend path (or a repo with both sides)")
+  .argument("<backendOrStart>", "backend path, or the start point if frontend and backend share a repo")
+  .argument("[start]", "component / function / class name, file path, or file:line")
   .option("--mermaid", "print a Mermaid sequence diagram")
   .option("--no-backend", "stop at the endpoint, don't expand backend internals")
+  .option("--cached", "reuse the existing .flowtrace/ index instead of re-indexing")
   .description("Full round trip: component → service → HTTP call → endpoint → services → tables")
-  .action(async (frontend: string, backend: string, start: string, opts: { mermaid?: boolean; backend: boolean }) => {
-    const [fe, be] = await Promise.all([loadFrontend(frontend), loadGraph(backend)]);
+  .action(async (frontend: string, second: string, third: string | undefined, opts: { mermaid?: boolean; backend: boolean; cached?: boolean }) => {
+    const [backendDir, start] = third === undefined ? [undefined, second] : [second, third];
+    const [fe, be] = await pair(frontend, backendDir, opts.cached);
     const flow = traceFlow(fe, be, start);
     console.log(opts.mermaid ? renderFlowMermaid(flow) : renderFlowText(flow, { backend: opts.backend }));
+  });
+
+program
+  .command("check")
+  .argument("<project>", "frontend path, backend path, or a repo with both")
+  .argument("[backend]", "backend path, if the frontend lives in a different repo")
+  .option("--json", "machine-readable output")
+  .option("--warn-only", "report problems but always exit 0")
+  .description("CI gate: fail (exit 1) on frontend calls with no backend route and on broken backend wiring")
+  .action(async (project: string, backend: string | undefined, opts: { json?: boolean; warnOnly?: boolean }) => {
+    const res = backend ? { frontend: await frontendOf(project), backend: await backendOf(backend) } : await indexProject(project);
+    const be = res.backend;
+    const fe = res.frontend;
+    const wiring = (be?.warnings ?? []).filter((w) => /never mounted|never include|doesn't exist|not found in source|handler not resolved|duplicate route/.test(w));
+    const links = fe && be ? linkCalls(fe, be) : [];
+    const drift = links.filter((l) => l.status !== "matched");
+    const ok = !wiring.length && !drift.length;
+    if (opts.json) {
+      console.log(JSON.stringify({
+        ok, backend: be?.framework, endpoints: be?.endpoints.length ?? 0, frontendCalls: links.length,
+        wiring, drift: drift.map((l) => ({ method: l.call.method, url: l.call.url, at: `${l.call.loc.file}:${l.call.loc.line}`, status: l.status, reason: l.note ?? l.alternatives?.join(" | ") })),
+      }, null, 2));
+    } else {
+      const parts = [be && `${be.framework}: ${be.endpoints.length} endpoints`, fe && be && `${links.length} frontend calls`].filter(Boolean);
+      console.log(`flowtrace check — ${parts.join(", ") || "nothing to check"}`);
+      for (const w of wiring) console.log(`  ✗ wiring: ${w}`);
+      for (const l of drift) console.log(`  ✗ ${l.call.method} ${l.call.url}  (${l.call.loc.file}:${l.call.loc.line})\n      ${l.note ?? `ambiguous: ${l.alternatives?.join(" | ")}`}`);
+      console.log(ok ? "  ✓ no problems" : `  ${wiring.length + drift.length} problem(s)`);
+    }
+    if (!ok && !opts.warnOnly) process.exitCode = 1;
   });
 
 program.parseAsync().catch((e) => { console.error(e.message); process.exit(1); });

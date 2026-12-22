@@ -1,10 +1,50 @@
 # flowtrace
 
-See how your frontend actually talks to your backend.
+**See how your frontend actually talks to your backend, and catch it when they stop matching.**
 
-Point flowtrace at your frontend and your backend (Spring Boot, Express or Django) and ask "how does this screen get its data?"
-It answers from static analysis, not guesswork: component → service/hook → HTTP call → endpoint →
-controller → service → repository → table, with file:line for every hop and a Mermaid sequence diagram.
+[![CI](https://github.com/tanmay0922/flowtrace/actions/workflows/ci.yml/badge.svg)](https://github.com/tanmay0922/flowtrace/actions/workflows/ci.yml)
+![license](https://img.shields.io/badge/license-MIT-blue)
+![backends](https://img.shields.io/badge/backends-Spring%20Boot%20%C2%B7%20Express%20%C2%B7%20Django-informational)
+![frontends](https://img.shields.io/badge/frontends-React%20%C2%B7%20Angular%20%C2%B7%20Next.js-informational)
+
+![flowtrace finding three broken API calls in a Next.js + Django app, then passing after the fix](docs/demo.gif)
+
+Frontend developers ask "where does this screen's data come from?" and "why does this call 404?" all the time.
+flowtrace answers from the code itself, using static analysis rather than guesswork:
+
+**component → hook / service → HTTP call → endpoint → middleware → controller → service → repository → table**
+
+with file:line for every hop. It also flags **drift**: frontend calls that hit no backend route, and backend routes
+that exist in code but are never wired up.
+
+## Quick start
+
+No install needed (Node 20+):
+
+```bash
+npx -y github:tanmay0922/flowtrace check  ./my-app                 # CI gate: drift + broken wiring, exit 1 on problems
+npx -y github:tanmay0922/flowtrace calls  ./my-app                 # every frontend call → the backend handler it hits
+npx -y github:tanmay0922/flowtrace flow   ./my-app OrderPage       # full round trip from a component
+npx -y github:tanmay0922/flowtrace trace  ./my-api '/orders/{id}' -m GET   # one endpoint, down to the tables
+```
+
+Pass one path when the frontend and backend live in the same repo, or two (`<frontend> <backend>`) when they don't.
+Or install it: `npm i -g github:tanmay0922/flowtrace`, then run `flowtrace …`.
+
+## Found in the wild
+
+flowtrace's first real run was on my own side projects. It found these bugs (each fixed in a PR with tests):
+
+| Repo | What flowtrace reported | Fix |
+|---|---|---|
+| Next.js + Django job board | `jobs/urls.py` never `include()`d, so **3 of 6 frontend calls hit nothing**; closest route `"jobs" vs "job-listings"` | [job-board#1](https://github.com/tanmay0922/job-board/pull/1) |
+| React + Express library | protected book router never mounted, so **`POST /api/books` ran with no auth** | [library#1](https://github.com/tanmay0922/-Online-Library-Management-System/pull/1) |
+| Express + Sequelize file service | 7 `require()`s pointing at files that don't exist, so **the upload routes were never registered** | [file-upload#1](https://github.com/tanmay0922/file-upload-microservice/pull/1) |
+
+On the open-source `spring-petclinic-angular` + `spring-petclinic-rest` pair it matches **31 of 31** frontend calls,
+including routes that only exist in an OpenAPI spec.
+
+## Example: one screen, end to end
 
 ```
 $ flowtrace flow ./petclinic-angular ./petclinic-rest OwnerDetailComponent
@@ -22,28 +62,9 @@ OwnerDetailComponent  [component]  owner-detail/owner-detail.component.ts:19
         returns: OwnerDto { firstName, lastName, address, city, telephone, id, pets }
 ```
 
-Backend only:
+Add `--mermaid` to get the same flow as a sequence diagram.
 
-```
-$ flowtrace trace ./petclinic-rest '/api/owners/${ownerId}' -m GET
-
-GET /petclinic/api/owners/{ownerId}   [openapi, confidence 0.85]
-  security: hasRole(@roles.OWNER_ADMIN)
-  params:   ownerId (path)
-  returns:  OwnerDto  { firstName, lastName, address, city, telephone, id, pets }  (generated from OpenAPI)
-
-  → [controller] OwnerRestControllerV1.getOwner  …/OwnerRestControllerV1.java:88
-    → [service] ClinicServiceImpl.findOwnerById  …/ClinicServiceImpl.java:200
-      → [service] ClinicServiceImpl.findEntityById  …/ClinicServiceImpl.java:257
-      → [repository] SpringDataOwnerRepository.findById  …/SpringDataOwnerRepository.java:55
-    → [mapper] OwnerMapper.toOwnerDto  …/OwnerMapper.java:21
-
-  data touched:
-    Owner → table owners
-      id, firstName:first_name, lastName:last_name, address, city, telephone, pets:OneToMany → Pet
-```
-
-## What it understands (v0.4)
+## What it understands
 
 **Frontend**
 - Angular `HttpClient` (`inject(HttpClient)` or constructor injection), axios (incl. `axios.create({ baseURL })`
@@ -75,7 +96,6 @@ GET /petclinic/api/owners/{ownerId}   [openapi, confidence 0.85]
 that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listings"`).
 
 **Spring Boot**
-
 - `@GetMapping` / `@PostMapping` / `@RequestMapping` (incl. `method=`), class prefixes, `${placeholders}`
 - API-first projects where controllers implement **OpenAPI-generated** interfaces (`operationId` → method)
 - `server.servlet.context-path`, `spring.mvc.servlet.path`
@@ -88,42 +108,61 @@ that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listi
   while skipping entity/DTO getters
 - Frontend-style URLs: `${environment.apiUrl}/owners/${id}`, `/owners/:id`, full `http://host/...` URLs
 
-## Use it
+## Commands
 
-```bash
-npm install && npm run build
+| Command | What it does |
+|---|---|
+| `check <project> [backend]` | Fails (exit 1) on frontend calls with no backend route and on broken backend wiring. `--json`, `--warn-only` |
+| `calls <frontend> [backend]` | Every frontend call → endpoint → handler, with a reason for each miss; endpoints no frontend calls. `--unmatched` |
+| `flow <frontend> [backend] <start>` | Round trip from a component, hook, function, file or `file:line`. `--mermaid`, `--no-backend` |
+| `trace <backend> <url> [-m METHOD]` | One endpoint: middleware, call chain, tables read and written, request/response fields. `--mermaid` |
+| `endpoints <backend> [-f text]` | List every route with its handler |
+| `index <project>` | Write the graph to `<project>/.flowtrace/` (other commands index on the fly; `--cached` reuses it) |
 
-node dist/cli.js index ../my-backend                      # Spring Boot / Express / Django (auto-detected)
-node dist/cli.js index ../my-frontend                     # Angular / React / Next / TS (auto-detected)
-node dist/cli.js index ../my-fullstack-repo               # both sides in one repo → index both
+## Use it in CI
 
-node dist/cli.js flow  ../my-frontend ../my-backend OrderPage           # full round trip
-node dist/cli.js flow  ../my-frontend ../my-backend OrderPage --mermaid # as a diagram
-node dist/cli.js calls ../my-frontend ../my-backend --unmatched         # contract drift report
-
-node dist/cli.js endpoints ../my-backend -f owners
-node dist/cli.js trace     ../my-backend '/owners/${id}' -m GET
+```yaml
+# .github/workflows/api-drift.yml
+name: API drift
+on: [pull_request]
+jobs:
+  flowtrace:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: npx -y github:tanmay0922/flowtrace check .
 ```
 
-`flow` accepts a component, class, hook or function name, a file path, or `file:line`.
+The PR fails when someone renames a route the UI still calls, forgets to mount a router, or calls `DELETE` on a
+`GET`/`PUT`-only endpoint.
 
-### As an MCP server (Claude Code, Cursor, …)
+## Use it from your AI agent (MCP)
 
 ```bash
-claude mcp add flowtrace -- node /abs/path/to/flowtrace/dist/mcp/server.js
+claude mcp add flowtrace -- npx -y -p github:tanmay0922/flowtrace flowtrace-mcp
 ```
 
-Then ask your agent: *"Using flowtrace with frontend ~/code/web and backend ~/code/api, explain how the owner
-details page loads and saves data."*
+Then ask: *"Using flowtrace on ~/code/my-app, explain how the order page loads and saves data."* The agent gets the
+real graph instead of guessing from file names.
 
-Tools: `trace_flow`, `list_api_calls`, `index_frontend`, `index_backend`, `list_endpoints`, `find_endpoint`, `trace_endpoint`.
+Tools: `trace_flow`, `list_api_calls`, `trace_endpoint`, `list_endpoints`, `find_endpoint`, `index_backend`, `index_frontend`.
 
 ## Develop
 
 ```bash
-npm test                     # fixtures + MCP round-trip test
-npm run dev -- trace test/fixtures/shop '/orders/${id}' -m GET
+git clone https://github.com/tanmay0922/flowtrace && cd flowtrace
+npm install                  # also builds dist/
+npm test                     # 22 tests: Spring, Express, Django, React fixtures + an MCP round trip
+npm run dev -- flow test/fixtures/shop-web test/fixtures/shop OrdersList
 ```
 
+How it works: [tree-sitter](https://tree-sitter.github.io/) parses Java, TypeScript/JavaScript and Python. Each
+backend indexer builds the same graph (endpoints, call edges, tables); the frontend indexer rebuilds URL strings from
+env files and constants. Matching and tracing run on that graph, and an LLM is never asked to guess the wiring.
+
 Design, graph schema and roadmap: [DESIGN.md](DESIGN.md).
-Next up: field lineage (which DB column feeds which field on screen).
+Next up: field lineage (which DB column feeds which field on screen), NestJS and FastAPI.
+
+MIT © Tanmay Upadhyay

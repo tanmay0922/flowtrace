@@ -20,7 +20,7 @@ import { indexFrontend, type FrontendIndex } from "../indexers/frontend.js";
 import { loadFrontend, saveFrontend } from "../graph/store.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText, renderFlowMermaid } from "../trace/flow.js";
 
-const server = new McpServer({ name: "flowtrace", version: "0.4.0" });
+const server = new McpServer({ name: "flowtrace", version: "0.5.0" });
 
 const cache = new Map<string, FlowGraph>();
 async function graphFor(backend: string): Promise<FlowGraph> {

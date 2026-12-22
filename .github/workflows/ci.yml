@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node: [20, 22]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+      - name: check passes on a clean full-stack fixture
+        run: node dist/cli.js check test/fixtures/shop-web test/fixtures/shop --warn-only
+      - name: check fails on a fixture with known drift
+        run: |
+          if node dist/cli.js check test/fixtures/express-api; then
+            echo "expected flowtrace check to fail on express-api (DELETE call + unmounted router)"; exit 1
+          fi

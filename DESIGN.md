@@ -93,7 +93,10 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
   and used to explain frontend misses. Verified on real repos: found an unmounted auth router and an unprotected
   `POST /api/books` (Express + Mongoose), a never-included `jobs/urls.py` behind 3 of 6 failing frontend calls (Next.js +
   DRF), and 7 broken `require()` paths (Express + Sequelize).
-- **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services.
+- **v0.5 (done):** `check` CI gate (exit 1 on drift / broken wiring, `--json`), one-path commands for repos with both
+  sides, index-on-demand (`--cached` to reuse), installable from GitHub (`npx github:tanmay0922/flowtrace`, plus a
+  `flowtrace-mcp` bin), GitHub Actions CI. Used to find and fix real bugs in three personal repos.
+- **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services; field lineage.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).
 
