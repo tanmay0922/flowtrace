@@ -27,3 +27,31 @@ jobs:
           if node dist/cli.js check test/fixtures/express-api; then
             echo "expected flowtrace check to fail on express-api (DELETE call + unmounted router)"; exit 1
           fi
+
+  vscode-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            vscode/package-lock.json
+      - run: npm ci
+      - run: npm ci
+        working-directory: vscode
+      - run: npx tsc -p .
+        working-directory: vscode
+      - run: npm test
+        working-directory: vscode
+      - name: Package .vsix
+        working-directory: vscode
+        run: |
+          node build.mjs --production
+          npx vsce package --no-dependencies -o flowtrace.vsix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flowtrace-vsix
+          path: vscode/flowtrace.vsix

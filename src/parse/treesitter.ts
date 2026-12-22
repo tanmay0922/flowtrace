@@ -1,29 +1,44 @@
 import Parser from "web-tree-sitter";
 import { createRequire } from "node:module";
-
-const require = createRequire(import.meta.url);
+import path from "node:path";
 
 export type SyntaxNode = Parser.SyntaxNode;
 export type Lang = "java" | "typescript" | "tsx" | "javascript" | "python";
 
 const WASM: Record<Lang, string> = {
-  java: "tree-sitter-wasms/out/tree-sitter-java.wasm",
-  typescript: "tree-sitter-wasms/out/tree-sitter-typescript.wasm",
-  tsx: "tree-sitter-wasms/out/tree-sitter-tsx.wasm",
-  javascript: "tree-sitter-wasms/out/tree-sitter-javascript.wasm",
-  python: "tree-sitter-wasms/out/tree-sitter-python.wasm",
+  java: "tree-sitter-java.wasm",
+  typescript: "tree-sitter-typescript.wasm",
+  tsx: "tree-sitter-tsx.wasm",
+  javascript: "tree-sitter-javascript.wasm",
+  python: "tree-sitter-python.wasm",
 };
 
 let initialized: Promise<void> | null = null;
 const parsers = new Map<Lang, Parser>();
 
+/**
+ * Where the .wasm files live. By default they're resolved from node_modules; a bundled host
+ * (the VS Code extension) ships them in its own folder and calls setWasmDir() first.
+ */
+let wasmDir: string | undefined;
+export function setWasmDir(dir: string) { wasmDir = dir; }
+
+function wasmPath(file: string, pkgPath: string): string {
+  if (wasmDir) return path.join(wasmDir, file);
+  // import.meta is only touched on this path, so bundles that call setWasmDir() never need it
+  const req = createRequire(import.meta.url);
+  return req.resolve(pkgPath);
+}
+
 /** Lazily create one parser per language (WASM, so no native build step). */
 export async function getParser(lang: Lang): Promise<Parser> {
-  if (!initialized) initialized = Parser.init();
+  if (!initialized) {
+    initialized = Parser.init(wasmDir ? { locateFile: (f: string) => path.join(wasmDir!, f) } : undefined);
+  }
   await initialized;
   let p = parsers.get(lang);
   if (!p) {
-    const language = await Parser.Language.load(require.resolve(WASM[lang]));
+    const language = await Parser.Language.load(wasmPath(WASM[lang], `tree-sitter-wasms/out/${WASM[lang]}`));
     p = new Parser();
     p.setLanguage(language);
     parsers.set(lang, p);

@@ -1,0 +1,175 @@
+{
+  "name": "flowtrace",
+  "displayName": "flowtrace — frontend ↔ backend flows",
+  "description": "See how each screen reaches the database: component → API call → endpoint → service → table. Diagrams, CodeLens and drift warnings for Spring Boot, Express and Django with React, Angular and Next.js.",
+  "version": "0.1.0",
+  "publisher": "tanmay0922",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tanmay0922/flowtrace"
+  },
+  "homepage": "https://github.com/tanmay0922/flowtrace#readme",
+  "bugs": {
+    "url": "https://github.com/tanmay0922/flowtrace/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Visualization",
+    "Linters",
+    "Other"
+  ],
+  "keywords": [
+    "architecture",
+    "diagram",
+    "api",
+    "frontend",
+    "backend",
+    "spring boot",
+    "express",
+    "django",
+    "react",
+    "angular",
+    "nextjs",
+    "mermaid",
+    "drift",
+    "codeviz"
+  ],
+  "pricing": "Free",
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "workspaceContains:**/package.json",
+    "workspaceContains:**/pom.xml",
+    "workspaceContains:**/build.gradle",
+    "workspaceContains:**/build.gradle.kts",
+    "workspaceContains:**/manage.py"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "flowtrace.showMap",
+        "title": "Show App Map",
+        "category": "flowtrace",
+        "icon": "$(type-hierarchy)"
+      },
+      {
+        "command": "flowtrace.showFlow",
+        "title": "Show Flow for This Component",
+        "category": "flowtrace"
+      },
+      {
+        "command": "flowtrace.showEndpoint",
+        "title": "Trace an Endpoint…",
+        "category": "flowtrace"
+      },
+      {
+        "command": "flowtrace.check",
+        "title": "Check Frontend ↔ Backend Drift",
+        "category": "flowtrace"
+      },
+      {
+        "command": "flowtrace.refresh",
+        "title": "Re-index",
+        "category": "flowtrace",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "flowtrace.exportHtml",
+        "title": "Export Diagrams as HTML…",
+        "category": "flowtrace"
+      },
+      {
+        "command": "flowtrace.exportMarkdown",
+        "title": "Export Diagrams as Markdown (Mermaid)…",
+        "category": "flowtrace"
+      }
+    ],
+    "views": {
+      "explorer": [
+        {
+          "id": "flowtrace.view",
+          "name": "flowtrace",
+          "icon": "media/icon.png"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "flowtrace.showMap",
+          "when": "view == flowtrace.view",
+          "group": "navigation"
+        },
+        {
+          "command": "flowtrace.refresh",
+          "when": "view == flowtrace.view",
+          "group": "navigation"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "flowtrace.showFlow",
+          "when": "resourceExtname =~ /\\.(tsx?|jsx?)$/",
+          "group": "navigation@90"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "flowtrace.showFlow",
+          "when": "editorIsOpen"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "flowtrace",
+      "properties": {
+        "flowtrace.frontendPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Frontend folder, relative to the workspace. Leave empty to find it automatically."
+        },
+        "flowtrace.backendPath": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Backend folder (Spring Boot, Express or Django), relative to the workspace, or an absolute path when the backend is a different repo. Leave empty to find it automatically."
+        },
+        "flowtrace.codeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show flow / endpoint links above components, API calls and route handlers."
+        },
+        "flowtrace.refreshOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Re-index when you save a file."
+        },
+        "flowtrace.driftSeverity": {
+          "type": "string",
+          "enum": [
+            "error",
+            "warning",
+            "information"
+          ],
+          "default": "warning",
+          "description": "How frontend calls with no backend route appear in the Problems panel."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "test": "node build.mjs && node --import tsx --test test/extension.test.ts",
+    "package": "node build.mjs --production && vsce package --no-dependencies",
+    "vscode:prepublish": "node build.mjs --production"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.24.0",
+    "ovsx": "^1.5.0"
+  }
+}

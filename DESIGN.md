@@ -101,6 +101,11 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
   Sequences model the request as a pipeline (middleware → handler) with table access drawn from the exact step to a
   Database participant; Spring Data read/write inferred from repository method names. `render_diagram` MCP tool.
   Every diagram for 5 projects (99 diagrams) verified to render in headless Chrome.
+- **VS Code extension 0.1 (done):** `vscode/` bundles the core with esbuild (grammars and Mermaid shipped with it, no
+  network). Diagram webview (CSP, theme-aware, click → open file:line), CodeLens on components / API calls / handlers,
+  drift + wiring diagnostics, Explorer tree, status bar, re-index on save, `frontendPath` / `backendPath` settings.
+  Tested against a mocked `vscode` API on the real bundle and the unpacked `.vsix`, and the webview in headless Chrome.
+  Published by `.github/workflows/publish-vscode.yml` (Marketplace Trusted Publishing + Open VSX).
 - **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services; field lineage.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).

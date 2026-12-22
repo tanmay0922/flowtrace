@@ -5,6 +5,7 @@
  *  - sequence diagram for one screen (component → services/hooks → HTTP → backend → Database)
  *  - flowchart "app map": screens → endpoints → tables, with drift and unreachable routes in red
  */
+import path from "node:path";
 import type { FlowGraph } from "../graph/types.js";
 import type { FrontendIndex } from "../indexers/frontend.js";
 import type { Trace } from "../trace/backend.js";
@@ -117,8 +118,15 @@ export interface ScreenDiagram { name: string; kind: string; file: string; line:
 export interface EndpointDiagram { id: string; handler: string; file?: string; line?: number; tables: string[]; calledBy: string[]; mermaid: string; unused: boolean; source: string }
 export interface Problem { kind: "drift" | "wiring"; title: string; detail: string; where?: string }
 
+export interface Loc { file: string; line: number }
+
 export interface DiagramModel {
   name: string;
+  /**
+   * Only with { withLocations: true } (the VS Code extension): absolute source locations for
+   * app-map node ids ("n12") and sequence participants ("p:OwnerService"), so clicks open the code.
+   */
+  locs?: Record<string, Loc>;
   generatedAt: string;
   backend?: { framework: string; endpoints: number; libraryEndpoints: number; tables: number };
   frontend?: { framework: string; calls: number; matched: number; components: number };
@@ -129,7 +137,7 @@ export interface DiagramModel {
 }
 
 /** Build every diagram for a project. Either side may be missing (backend-only or frontend-only repos). */
-export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, be: FlowGraph | undefined): DiagramModel {
+export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, be: FlowGraph | undefined, opts: { withLocations?: boolean } = {}): DiagramModel {
   const problems: Problem[] = [];
   const links: CallLink[] = fe && be ? linkCalls(fe, be) : [];
   const traces = new Map<string, Trace>();
@@ -181,8 +189,31 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
     if (/never mounted|never include|doesn't exist|not found in source|handler not resolved|duplicate route/.test(w)) problems.push({ kind: "wiring", title: w.split(/ — |: /)[0], detail: w });
   }
 
+  const map = appMap(be, screenCalls, endpoints);
+  let locs: Record<string, Loc> | undefined;
+  if (opts.withLocations) {
+    locs = {};
+    const abs = (root: string | undefined, f: string | undefined, line?: number): Loc | undefined =>
+      root && f && !f.startsWith("(") ? { file: path.resolve(root, f), line: Math.max(1, line ?? 1) } : undefined;
+    const put = (key: string, l: Loc | undefined) => { if (l && !locs![key]) locs![key] = l; };
+    for (const [key, nid] of map.ids) {
+      const [kind, rest] = [key.slice(0, 1), key.slice(2)];
+      if (kind === "s") { const sc = screens.find((x) => x.name === rest); put(nid, abs(fe?.root, sc?.file, sc?.line)); }
+      if (kind === "e") { const e = endpoints.find((x) => x.id === rest); put(nid, abs(be?.root, e?.file, e?.line)); }
+      if (kind === "t") { const t = be?.nodes.find((n) => n.kind === "table" && n.name === rest); put(nid, abs(be?.root, t?.loc?.file, t?.loc?.line)); }
+      if (kind === "m") { const l = links.find((x) => !x.endpoint && `${x.call.method} ${x.call.url}` === rest); put(nid, abs(fe?.root, l?.call.loc.file, l?.call.loc.line)); }
+      if (kind === "u") put(nid, abs(be?.root, rest, 1));
+    }
+    // sequence participants: class / module / view names, and frontend units
+    for (const n of be?.nodes ?? []) if (n.kind === "class" || n.kind === "entity") put(`p:${n.name}`, abs(be!.root, n.loc?.file, n.loc?.line));
+    for (const n of be?.nodes ?? []) if (n.kind === "method" && n.data?.className) put(`p:${n.data.className}`, abs(be!.root, n.loc?.file, n.loc?.line));
+    for (const u of fe?.units ?? []) put(`p:${u.owner ?? u.name}`, abs(fe!.root, u.loc.file, u.loc.line));
+    for (const s of screens) put(`screen:${s.name}`, abs(fe?.root, s.file, s.line));
+    for (const e of endpoints) put(`endpoint:${e.id}`, abs(be?.root, e.file, e.line));
+  }
+
   return {
-    name, generatedAt: new Date().toISOString(),
+    name, generatedAt: new Date().toISOString(), locs,
     backend: be ? {
       framework: be.framework ?? "backend",
       endpoints: be.endpoints.filter((e) => e.source !== "library").length,
@@ -190,13 +221,13 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
       tables: be.nodes.filter((n) => n.kind === "table").length,
     } : undefined,
     frontend: fe ? { framework: fe.framework.join(", ") || "js/ts", calls: fe.apiCalls.length, matched: links.filter((l) => l.status === "matched").length, components: screens.length } : undefined,
-    map: appMap(be, screenCalls, endpoints),
+    map: map.src,
     screens, endpoints, problems,
   };
 }
 
 /** Flowchart: screens → endpoints → tables. Unmatched calls and unreachable routes in red. */
-function appMap(be: FlowGraph | undefined, screenCalls: Map<string, CallLink[]>, endpoints: EndpointDiagram[]): string {
+function appMap(be: FlowGraph | undefined, screenCalls: Map<string, CallLink[]>, endpoints: EndpointDiagram[]): { src: string; ids: Map<string, string> } {
   const ids = new Map<string, string>();
   const id = (key: string) => { if (!ids.has(key)) ids.set(key, `n${ids.size}`); return ids.get(key)!; };
   const L: string[] = ["flowchart LR"];
@@ -267,5 +298,5 @@ function appMap(be: FlowGraph | undefined, screenCalls: Map<string, CallLink[]>,
     "  classDef bad fill:#ffebe9,stroke:#cf222e,color:#82071e,stroke-width:2px",
     ...["FE", "API", "DB"].filter((g) => L.some((l) => l.includes(`subgraph ${g}[`))).map((g) => `  style ${g} fill:transparent,stroke:#8c959f,stroke-dasharray:3 3`),
   );
-  return L.join("\n");
+  return { src: L.join("\n"), ids };
 }

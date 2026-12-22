@@ -17,6 +17,13 @@ flowtrace answers from the code itself, using static analysis rather than guessw
 with file:line for every hop. It also flags **drift**: frontend calls that hit no backend route, and backend routes
 that exist in code but are never wired up.
 
+## In VS Code
+
+The **flowtrace extension** puts all of this next to your code: an app map and sequence diagrams you can click
+through to the source, CodeLens above components, API calls and route handlers, and drift warnings in the Problems
+panel. See [vscode/README.md](vscode/README.md). Until it's on the Marketplace, install the `.vsix` from the
+[latest release](https://github.com/tanmay0922/flowtrace/releases) with **Extensions › … › Install from VSIX**.
+
 ## Quick start
 
 No install needed (Node 20+):
