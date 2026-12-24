@@ -130,7 +130,7 @@ test("django: get_queryset() counts as the view's table, in inherited actions an
   const put = (f: string, s: string) => { mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); writeFileSync(path.join(dir, f), s); };
   put("manage.py", "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings')\n");
   put("proj/__init__.py", ""); put("proj/settings.py", "ROOT_URLCONF = 'proj.urls'\nINSTALLED_APPS = ['jobs']\n");
-  put("proj/urls.py", "from django.urls import path, include\nurlpatterns = [path('api/', include('jobs.urls'))]\n");
+  put("proj/urls.py", "from django.urls import path, include\nurlpatterns = [path('api/', include('jobs.urls')), path('api/auth/', include('dj_rest_auth.urls'))]\n");
   put("jobs/__init__.py", "");
   put("jobs/models.py", "from django.db import models\nclass Job(models.Model):\n    title = models.CharField()\nclass Team(models.Model):\n    name = models.CharField()\nclass Application(models.Model):\n    job = models.ForeignKey(Job, on_delete=models.CASCADE)\n");
   put("jobs/serializers.py", "from rest_framework import serializers\nfrom .models import Application\nclass AppSerializer(serializers.ModelSerializer):\n    class Meta:\n        model = Application\n        fields = ['id']\n");
@@ -163,4 +163,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
   assert.deepEqual(ops("POST /api/applications"), ["jobs_application:write"]);
   assert.deepEqual(ops("GET /api/applications/{pk}/summary"), ["jobs_application:read", "jobs_team:read"]);
   assert.deepEqual(ops("GET /api/applications/ping"), []);
+  assert.deepEqual(ops("GET /api/auth/user"), ["auth_user:read"]);
+  assert.deepEqual(ops("PUT /api/auth/user"), ["auth_user:write"]);
 });
