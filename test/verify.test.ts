@@ -11,6 +11,9 @@ import { renderDiff } from "../src/trace/diff.js";
 import { verifyChange } from "../src/trace/verify.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// test files run in parallel: a private temp dir, so "nothing left behind" is about this file only
+process.env.TMPDIR = mkdtempSync(path.join(realpathSync(os.tmpdir()), "ft-verify-"));
+process.on("exit", () => rmSync(process.env.TMPDIR!, { recursive: true, force: true }));
 const git = (cwd: string, ...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { cwd, encoding: "utf8" });
 
 /** One git repo with web/ (React, git-ignored .env) and api/ (Spring), like a real monorepo. */
