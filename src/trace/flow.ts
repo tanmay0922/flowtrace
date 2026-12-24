@@ -4,7 +4,7 @@
  */
 import type { FlowGraph, Endpoint } from "../graph/types.js";
 import type { ApiCall, FrontendIndex, Unit } from "../indexers/frontend.js";
-import { staticCount, matchEndpoint, normalizeUrl, traceEndpoint, type Trace } from "./backend.js";
+import { staticCount, type EndpointMatch, matchEndpoint, normalizeUrl, traceEndpoint, type Trace } from "./backend.js";
 
 export interface CallLink {
   call: ApiCall;
@@ -29,15 +29,21 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
   const links = fe.apiCalls.map((call): CallLink => {
     // fetch(url): with nothing literal to go on, any match would be made up
     if (normalizeUrl(call.url).every((s) => s === "*") && /\{/.test(call.url)) return { call, score: 0, status: "unmatched", note: "the whole URL is only known at run time", unsure: "the whole URL is only known at run time" };
-    const ms = matchEndpoint(be, call.url, call.method === "UNKNOWN" ? undefined : call.method).filter((m) => m.score >= MIN_SCORE && (!exact(call) || m.reason === "full path match"));
+    const method = call.method === "UNKNOWN" ? undefined : call.method;
+    const good = (m: EndpointMatch) => m.score >= MIN_SCORE && (!exact(call) || m.reason === "full path match");
+    const ms = be.framework === "next" ? nextMatches(be, call.url, method, good) : matchEndpoint(be, call.url, method).filter(good);
     if (!ms.length) {
-      const anyMethod = call.method !== "UNKNOWN" ? matchEndpoint(be, call.url).filter((m) => m.score >= MIN_SCORE && (!exact(call) || m.reason === "full path match")) : [];
+      const anyMethod = call.method !== "UNKNOWN" ? (be.framework === "next" ? nextMatches(be, call.url, undefined, good) : matchEndpoint(be, call.url).filter(good)) : [];
       const note = anyMethod.length
         ? `path exists but not for ${call.method} (backend has ${[...new Set(anyMethod.map((m) => m.endpoint.method))].join(", ")})`
         : call.unresolved.length ? `base URL not resolved (${call.unresolved.join(", ")})` : "no backend route with this path";
       return { call, score: 0, status: "unmatched", note: explainMiss(call, be) ?? note };
     }
     const [best, ...rest] = ms;
+    if (be.framework === "next" && best.endpoint.source === "library") {
+      const why = `next.config sends ${best.endpoint.path} to another server`;
+      return { call, score: 0, status: "unmatched", note: why, unsure: why };
+    }
     // /logs/count beats /logs/{id}: every router here prefers the literal segment
     const ties = rest.filter((r) => r.score === best.score && r.endpoint.path !== best.endpoint.path && (r.reason === "full path match") === (best.reason === "full path match") && staticCount(r.endpoint) === staticCount(best.endpoint));
     return {
@@ -72,7 +78,8 @@ function runtimeSegment(call: ApiCall, be: FlowGraph): boolean {
     if (call.method !== "UNKNOWN" && e.method !== call.method && e.method !== "ANY") return false;
     const r = e.path.split("/").filter(Boolean);
     if (r.length !== segs.length) return false;
-    return r.every((x, i) => /^\{.+\}$/.test(x) || x === segs[i] || (segs[i] === "*" && !/(id|slug|key|token|name)\}?$/i.test(names[i])));
+    const standsForWord = (x: string, i: number) => segs[i] === "*" && !/^\{.+\}$/.test(x) && !/(id|slug|key|token|name)\}?$/i.test(names[i]);
+    return r.some(standsForWord) && r.every((x, i) => /^\{.+\}$/.test(x) || x === segs[i] || standsForWord(x, i));
   });
 }
 
@@ -80,6 +87,46 @@ const hostOf = (url: string) => /^https?:\/\/([^/]+)/i.exec(url)?.[1].toLowerCas
 function isExternal(url: string, own: Set<string | undefined>): boolean {
   const h = hostOf(url);
   return !!h && !own.has(h) && !/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:|$)/.test(h) && !h.includes("{");
+}
+
+/**
+ * Next.js picks one file by path first and only then looks at the method: PUT /items/new is a 405 when
+ * items/new only exports GET, even though items/[id] has a PUT. Rewrites apply when no file fits.
+ */
+function nextMatches(be: FlowGraph, url: string, method: string | undefined, good: (m: EndpointMatch) => boolean, hops = 0): EndpointMatch[] {
+  const all = matchEndpoint(be, url).map((m) => ({ ...m, score: m.reason === "full path match" ? Math.max(m.score, MIN_SCORE) : m.score })).filter(good);
+  const full = all.filter((m) => m.reason === "full path match" && m.endpoint.source !== "library");
+  if (full.length) {
+    const winner = full.map((m) => m.endpoint.path).sort(byRoutePriority)[0];
+    return full.filter((m) => m.endpoint.path === winner && (!method || m.endpoint.method === method || m.endpoint.method === "ANY"));
+  }
+  if (hops < 3) for (const f of be.forwards ?? []) {
+    const to = forward(f, url);
+    if (to) return nextMatches(be, to, method, good, hops + 1);
+  }
+  return all.filter((m) => !method || m.endpoint.method === method || m.endpoint.method === "ANY");
+}
+
+/** Left to right: a word beats [id], [id] beats [...slug], and that beats [[...slug]]. */
+function byRoutePriority(a: string, b: string): number {
+  const rank = (s: string | undefined) => (s === undefined ? 0 : !/^\{.+\}$/.test(s) ? 1 : !s.startsWith("{...") ? 2 : s.endsWith("?}") ? 4 : 3);
+  const [x, y] = [a, b].map((p) => p.split("/").filter(Boolean));
+  for (let i = 0; i < Math.max(x.length, y.length); i++) { const d = rank(x[i]) - rank(y[i]); if (d) return d; }
+  return 0;
+}
+
+/** "/old/a/b" through { from: "/old/{...p?}", to: "/api/{...p?}" } -> "/api/a/b" */
+function forward(f: { from: string; to: string }, url: string): string | undefined {
+  const segs = normalizeUrl(url), src = f.from.split("/").filter(Boolean);
+  const vars = new Map<string, string[]>();
+  for (let i = 0; i < src.length; i++) {
+    const v = /^\{(\.\.\.)?(\w+)(\?)?\}$/.exec(src[i]);
+    if (v?.[1]) { if (!v[3] && segs.length <= i) return; vars.set(v[2], segs.slice(i)); segs.length = i; src.length = i; break; }
+    if (segs[i] === undefined || (!v && segs[i] !== src[i])) return;
+    if (v) vars.set(v[2], [segs[i]]);
+  }
+  if (segs.length !== src.length) return;
+  return "/" + f.to.split("/").filter(Boolean).flatMap((s) => { const v = /^\{(?:\.\.\.)?(\w+)\??\}$/.exec(s); return v ? (vars.get(v[1]) ?? []).map((x) => (x === "*" ? "{x}" : x)) : [s]; }).join("/");
 }
 
 /** Backend endpoints no call in this frontend reaches (library routes like allauth's are left out). */

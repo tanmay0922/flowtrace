@@ -94,6 +94,8 @@ export interface FlowGraph {
   endpoints: Endpoint[];
   /** Routes defined in code but not reachable (router never mounted, urls.py never included). Paths lack the missing prefix. */
   unreachable?: { method: HttpMethod; path: string; where: string; reason: string }[];
+  /** Next.js rewrites / redirects that stay inside the app: "/old/{...p?}" is answered by "/api/{...p?}". */
+  forwards?: { from: string; to: string }[];
   nodes: GraphNode[];
   edges: GraphEdge[];
   warnings: string[];

@@ -67,7 +67,7 @@ test("next: calls match exactly; what can't be known is not reported as broken",
   assert.deepEqual(links.filter(isDrift).map((l) => `${l.call.method} ${l.call.url}`), [
     "GET /orders", "GET /api/user/1", "DELETE /api/orders", "GET /api/docs", "GET /api/internal/debug", "GET /api/broken", "GET /api/legacy/report",
   ]);
-  assert.deepEqual(links.filter((l) => l.unsure).map((l) => l.call.url), ["{u}", "https://api.github.com/repos/x/y"]);
+  assert.deepEqual(links.filter((l) => l.unsure).map((l) => l.call.url), ["{u}", "/api/search/books/new", "https://api.github.com/repos/x/y"]);
   assert.deepEqual(unusedEndpoints(links, be!).map((e) => e.id), ["POST /api/auth/{...nextauth}"]);
   assert.equal(matchEndpoint(be!, "/api/shop/a/b", "GET")[0].endpoint.id, "GET /api/shop/{...path?}");
   assert.equal(matchEndpoint(be!, "/api/docs", "GET").length, 0);
@@ -150,4 +150,62 @@ test("next in front of a separate backend: its route handlers are a proxy, so th
   const r = cli("check", web, path.join(here, "fixtures/express-api"));
   assert.equal(r.code, 1);
   assert.match(r.out, /nothing-here/);
+});
+
+/** Every expectation here is what `next start` (16.5) answered for the same files: 404 / 405 or served. */
+test("next: routing agrees with a real Next.js server", async (t) => {
+  const dir = tmp(t);
+  const verbs = (...m: string[]) => m.map((x) => `export async function ${x}() {}`).join("\n");
+  put(dir, "package.json", `{"dependencies":{"next":"16","react":"19"}}`);
+  put(dir, "next.config.mjs", `export default {
+    async rewrites() { return [{ source: "/api/alias/:id", destination: "/api/plain" }, { source: "/legacy-api/:path*", destination: "/api/:path*" }] },
+    async redirects() { return [{ source: "/api/moved", destination: "/api/plain", permanent: false }] } };`);
+  put(dir, "src/app/api/plain/route.ts", verbs("GET"));
+  put(dir, "src/app/api/items/[id]/route.ts", verbs("GET", "PUT", "DELETE"));
+  put(dir, "src/app/api/items/new/route.ts", verbs("GET"));
+  put(dir, "src/app/api/items/[id]/[...rest]/route.ts", verbs("GET"));
+  put(dir, "src/app/api/opt/[[...x]]/route.ts", verbs("GET"));
+  put(dir, "src/app/api/%5Funder/route.ts", verbs("GET"));
+  put(dir, "src/app/api/commented/route.ts", `// export async function GET() {}\n${verbs("POST")}`);
+  put(dir, "src/pages/api/deep/[id].ts", `export default function h(req, res) { if (req.method !== "GET") return res.status(405).end(); res.json(1); }`);
+  const served = ["GET /api/plain/", "GET /api/items/1", "PUT /api/items/1", "GET /api/items/new", "GET /api/items/1/a/b", "GET /api/opt", "GET /api/opt/1/2",
+    "GET /api/_under", "POST /api/commented", "GET /api/deep/3", "GET /api/alias/5", "GET /legacy-api/plain", "GET /api/moved"];
+  const refused = ["POST /api/plain", "PUT /api/items/new", "DELETE /api/items/new", "PUT /api/items/1/a", "GET /api/items", "GET /api/commented", "POST /api/deep/3",
+    "POST /api/alias/5", "GET /legacy-api/nothing", "POST /legacy-api/plain", "GET /api/PLAIN", "GET /plain"];
+  put(dir, "src/app/page.tsx", `export default function P() { ${[...served, ...refused].map((c) => `fetch("${c.split(" ")[1]}", { method: "${c.split(" ")[0]}" });`).join("\n")} return <p/>; }`);
+  const { backend: be, frontend: fe } = await indexProject(dir);
+  const links = linkCalls(fe!, be!);
+  assert.deepEqual(links.filter(isDrift).map((l) => `${l.call.method} ${l.call.url}`), refused);
+  assert.equal(links.filter((l) => l.unsure).length, 0);
+});
+
+test("next: survives loops, junk configs and very long call chains", async (t) => {
+  const dir = tmp(t);
+  put(dir, "package.json", "{oops");
+  put(dir, "next.config.js", `module.exports = { rewrites: async () => [{ source: "/x/:p*", destination: "/y/:p*" }, { source: "/y/:p*", destination: "/x/:p*" }] }; ((( `);
+  put(dir, "tsconfig.json", "{ bad");
+  put(dir, "app/api/a/route.ts", `export * from "./b"; import { f0 } from "../../../lib"; export const POST = async () => f0();`);
+  put(dir, "app/api/a/b.ts", `export * from "./route"; export { GET } from "./b";`);
+  put(dir, "lib.ts", Array.from({ length: 12000 }, (_, i) => `export const f${i} = () => f${i + 1}();`).join("\n"));
+  put(dir, "app/page.tsx", `export default function P() { fetch("/x/1"); return <p/>; }`);
+  put(dir, "middleware.ts", `export const config = { matcher: ["/((a+)+)+$"] }; export function middleware() {}`);
+  const { backend: be, frontend: fe } = await indexProject(dir);
+  assert.ok(be!.endpoints.some((e) => e.id === "POST /api/a"));
+  assert.equal(linkCalls(fe!, be!)[0].status, "unmatched");
+});
+
+test("next: a redirect that only applies to some hosts doesn't make every call look served", async (t) => {
+  const dir = tmp(t);
+  put(dir, "package.json", `{"dependencies":{"next":"16","react":"19"}}`);
+  put(dir, "next.config.js", `module.exports = {
+    async headers() { return [{ source: "/:path*", headers: [{ key: "x", value: "y" }] }]; },
+    async redirects() { return [
+      { source: "/api/:path*", missing: [{ type: "host", value: ".*example.com" }], destination: "/", permanent: false },
+      { source: "/:path*", has: [{ type: "host", value: "old.example.com" }], destination: "https://example.com/:path*", permanent: true }]; } };`);
+  put(dir, "app/api/folders/permissions/route.ts", "export async function GET() {}");
+  put(dir, "app/page.tsx", `export default function P() { fetch("/api/folder/permissions"); return <p/>; }`);
+  const { backend: be, frontend: fe } = await indexProject(dir);
+  const [l] = linkCalls(fe!, be!);
+  assert.equal(isDrift(l), true);
+  assert.match(l.note!, /"folder" vs "folders"/);
 });

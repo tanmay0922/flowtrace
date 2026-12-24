@@ -104,7 +104,11 @@ async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] })
   const ix = new Indexer(files, env, warnings);
   ix.run();
 
-  const pkg = all.includes("package.json") ? JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) : {};
+  let pkg: any = {};
+  if (all.includes("package.json")) {
+    try { pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) ?? {}; }
+    catch (e) { warnings.push(`package.json is not valid JSON (${(e as Error).message})`); }
+  }
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
   const framework = [
     deps["@angular/core"] && "angular", deps.react && "react", deps.vue && "vue", deps.next && "next", deps.svelte && "svelte",

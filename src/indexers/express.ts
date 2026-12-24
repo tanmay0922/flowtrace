@@ -478,12 +478,24 @@ export class ExpressIndexer {
     fn = { id, name, mod: m, node, role: roleOf(m.file, name) };
     this.fns.set(id, fn);
     this.usedFiles.add(m.file);
-    const data = this.scanFn(fn);
     this.addNode({ id, kind: "method", name: `${modName(m.file)}.${name}`, loc: { file: m.file, line: node.startPosition.row + 1 },
-      data: { className: modName(m.file), role: fn.role, sql: data.length ? data : undefined } });
+      data: { className: modName(m.file), role: fn.role } });
     this.addNode({ id: `class:${m.file}`, kind: "class", name: modName(m.file), loc: { file: m.file, line: 1 }, data: { role: fn.role } });
+    // a queue, not recursion: call chains can be longer than the JS stack
+    this.toScan.push(fn);
+    if (!this.scanning) {
+      this.scanning = true;
+      try {
+        for (let f = this.toScan.shift(); f; f = this.toScan.shift()) {
+          const data = this.scanFn(f);
+          if (data.length) this.nodes.get(f.id)!.data!.sql = data;
+        }
+      } finally { this.scanning = false; }
+    }
     return fn;
   }
+  private toScan: Fn[] = [];
+  private scanning = false;
 
   /** Walk a function body: calls into other project functions, model / SQL data access. */
   protected scanFn(fn: Fn): { table: string; op: "read" | "write"; via: string }[] {

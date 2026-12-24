@@ -61,7 +61,7 @@ class NextIndexer extends ExpressIndexer {
     const routes = this.files.map((f) => nextRouteFile(f, appDirs)).filter((r): r is NextRoute => !!r);
     const apps = [...new Set(routes.map((r) => r.app))];
     if (apps.length > 1) this.warnings.push(`${apps.length} Next.js apps in this folder (${apps.join(", ")}); their routes are listed together. Point flowtrace at one app for exact results.`);
-    const config = new Map<string, { basePath: string; rewrites: string[] }>();
+    const config = new Map<string, NextConfig>();
     const gate = new Map<string, (p: string) => Before>();
     for (const a of apps) { config.set(a, await this.readConfig(a)); gate.set(a, this.middlewareOf(a)); }
 
@@ -79,8 +79,8 @@ class NextIndexer extends ExpressIndexer {
       }
       for (const h of found) this.addEndpoint(r, m, full, h, gate.get(r.app)!(r.path));
     }
-    // rewrites() can answer a URL that has no file. Real files win, so these only fill gaps.
-    for (const [, c] of config) for (const src of c.rewrites) {
+    // rewrites() to another server can answer a URL that has no file. Real files win, so these only fill gaps.
+    for (const [, c] of config) for (const src of c.external) {
       const p = c.basePath + src;
       if (this.endpoints.some((e) => e.path === p)) continue;
       this.endpoints.push({ id: `ANY ${p}`, method: "ANY", path: p, rawPath: src, params: [], source: "library", confidence: 0.6 });
@@ -95,6 +95,7 @@ class NextIndexer extends ExpressIndexer {
     return {
       version: 1, framework: "next", root: this.root, indexedAt: new Date().toISOString(),
       files: this.backendFiles(), unreachable: this.unreachable,
+      forwards: [...config.values()].flatMap((c) => c.forwards),
       endpoints: [...byId.values()].sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method)),
       nodes: [...this.nodes.values()], edges: this.edges, warnings: [...new Set(this.warnings)],
     };
@@ -237,16 +238,24 @@ class NextIndexer extends ExpressIndexer {
 
   /* ---------------- next.config, schema.prisma ---------------- */
 
-  private async readConfig(app: string): Promise<{ basePath: string; rewrites: string[] }> {
+  private async readConfig(app: string): Promise<NextConfig> {
     const f = this.everything.find((x) => dirOf(x) === app && /(^|\/)next\.config\.[cm]?[jt]s$/.test(x));
-    if (!f) return { basePath: "", rewrites: [] };
-    const src = (await this.read(f)).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "");
-    const base = /\bbasePath\s*:\s*["'`](\/[^"'`$]*)["'`]/.exec(src)?.[1].replace(/\/$/, "") ?? "";
-    const from = src.search(/\brewrites\b/);
-    const rest = from < 0 ? "" : src.slice(from);
-    const end = rest.slice(8).search(/\b(redirects|headers)\s*(\(|:)/);
-    const rewrites = [...(end < 0 ? rest : rest.slice(0, end + 8)).matchAll(/\bsource\s*:\s*["'`](\/[^"'`$]*)["'`]/g)].map((x) => x[1]).filter((s) => !/[()]/.test(s));
-    return { basePath: base, rewrites: rewrites.map((s) => s.split("/").map((seg) => seg.replace(/^:(\w+)\*$/, "{...$1?}").replace(/^:(\w+)\+$/, "{...$1}").replace(/^:(\w+)$/, "{$1}")).join("/")) };
+    const out: NextConfig = { basePath: "", external: [], forwards: [] };
+    if (!f) return out;
+    const src = (await this.read(f)).replace(/\/\*[\s\S]*?\*\/(?!["'`])|^\s*\/\/.*$/gm, "");
+    out.basePath = /\bbasePath\s*:\s*["'`](\/[^"'`$]*)["'`]/.exec(src)?.[1].replace(/\/$/, "") ?? "";
+    const template = (u: string) => u.split(/[?#]/)[0].split("/").map((seg) => seg.replace(/^:(\w+)\*$/, "{...$1?}").replace(/^:(\w+)\+$/, "{...$1}").replace(/^:(\w+)$/, "{$1}")).join("/").replace(/(.)\/$/, "$1");
+    // each entry runs from one `source:` to the next; headers() entries have no destination
+    for (const entry of src.split(/\bsource\s*:\s*(?=["'`])/).slice(1)) {
+      const from = /^["'`](\/[^"'`$]*)["'`]/.exec(entry)?.[1];
+      const at = entry.search(/\bdestination\b/);
+      // `has` / `missing` rules only apply to some hosts, cookies or headers: they prove nothing about a normal call
+      if (!from || at < 0 || /[()]/.test(from) || /\b(has|missing)\s*:\s*\[/.test(entry)) continue;
+      const to = /^destination\s*:\s*["'`](\/(?!\/)[^"'`$]*)["'`]/.exec(entry.slice(at))?.[1];
+      if (to) out.forwards.push({ from: out.basePath + template(from), to: out.basePath + template(to) });
+      else out.external.push(template(from));
+    }
+    return out;
   }
 
   private async readPrisma() {
@@ -275,13 +284,15 @@ class NextIndexer extends ExpressIndexer {
   protected prismaTable(model: string): string { return this.prisma.get(model)?.table ?? model; }
 }
 
+interface NextConfig { basePath: string; external: string[]; forwards: { from: string; to: string }[] }
 interface Handler { method: HttpMethod; line: number; fn?: Fn; before: Before }
 
 const dirOf = (f: string) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "");
 
 /** Does a middleware matcher like "/api/:path*" or "/((?!_next|api/auth).*)" cover this route? */
 function matches(pattern: string, route: string): boolean {
-  if (pattern.length > 300) return true;
+  // nested quantifiers like (a+)+ can take forever; assume those match
+  if (pattern.length > 300 || /[+*}]\)*\)[+*{]/.test(pattern)) return true;
   const sample = route.replace(/\{[^}]*\}/g, "x");
   const re = pattern.replace(/\/:\w+\*/g, "(?:/.*)?").replace(/\/:\w+\+/g, "/.+").replace(/:\w+\?/g, "[^/]*").replace(/:\w+(?=\()/g, "").replace(/:\w+/g, "[^/]+");
   try { return new RegExp(`^${re}/?$`).test(sample); } catch { return true; }
