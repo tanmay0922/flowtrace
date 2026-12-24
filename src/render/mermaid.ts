@@ -11,7 +11,7 @@ import type { FrontendIndex } from "../indexers/frontend.js";
 import type { Trace } from "../trace/backend.js";
 import { traceEndpoint } from "../trace/backend.js";
 import type { Flow, CallLink } from "../trace/flow.js";
-import { linkCalls, traceFlow, unusedEndpoints } from "../trace/flow.js";
+import { isDrift, linkCalls, traceFlow, unusedEndpoints } from "../trace/flow.js";
 
 /** Escape text for Mermaid labels/messages (# and ; are syntax; quotes break node labels). */
 export function mtext(s: string): string {
@@ -159,7 +159,7 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
       screenCalls.set(key, reached);
       screens.push({
         name: key, kind: u.kind, file: u.loc.file, line: u.loc.line, calls: reached.length,
-        problems: reached.filter((l) => l.status !== "matched").length, mermaid: flowSequence(flow),
+        problems: reached.filter(isDrift).length, mermaid: flowSequence(flow),
       });
     }
   }
@@ -182,7 +182,7 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
   });
 
   // problems
-  for (const l of links.filter((x) => x.status !== "matched")) {
+  for (const l of links.filter(isDrift)) {
     problems.push({ kind: "drift", title: `${l.call.method} ${l.call.url}`, detail: l.note ?? `ambiguous: ${l.alternatives?.join(" | ")}`, where: `${l.call.loc.file}:${l.call.loc.line}` });
   }
   for (const w of be?.warnings ?? []) {

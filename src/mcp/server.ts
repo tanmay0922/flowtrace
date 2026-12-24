@@ -13,7 +13,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { indexBackend } from "../indexers/project.js";
+import { indexBackend, indexFrontendOnly } from "../indexers/project.js";
 import { detectProject } from "../indexers/detect.js";
 import { saveGraph } from "../graph/store.js";
 import { matchEndpoint, traceEndpoint, renderTraceText } from "../trace/backend.js";
@@ -62,7 +62,7 @@ function freshCache<T>(build: (root: string) => Promise<T>) {
 }
 const graphFor = freshCache<FlowGraph>(async (root) => { const g = await indexBackend(root); await saveGraph(g); return g; });
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
-const backendArg = z.string().describe("Absolute path to the backend project root (Spring Boot, Express or Django)");
+const backendArg = z.string().describe("Absolute path to the backend project root (Spring Boot, Express, Django, or a Next.js app with API routes)");
 
 server.registerTool(
   "index_backend",
@@ -137,6 +137,9 @@ const frontendFor = freshCache<FrontendIndex>(async (root) => {
   await saveFrontend(ix);
   return ix;
 });
+const frontendOnlyFor = freshCache<FrontendIndex>(async (root) => { const ix = await indexFrontendOnly(root); await saveFrontend(ix); return ix; });
+/** One folder with both sides, or a frontend whose backend is somewhere else. */
+const frontendWith = (frontend: string, backend: string) => (path.resolve(frontend) === path.resolve(backend) ? frontendFor : frontendOnlyFor)(frontend);
 /** In a repo with both sides (React + Express), keep server files out of the frontend index. */
 async function backendFilesIn(root: string): Promise<string[]> {
   try { const d = await detectProject(root); return d.backend ? (await graphFor(root)).files ?? [] : []; } catch { return []; }
@@ -164,7 +167,7 @@ server.registerTool(
     inputSchema: { frontend: frontendArg, backend: backendArg, only_problems: z.boolean().optional() },
   },
   async ({ frontend, backend, only_problems }) => {
-    const [fe, be] = await Promise.all([frontendFor(frontend), graphFor(backend)]);
+    const [fe, be] = await Promise.all([frontendWith(frontend, backend), graphFor(backend)]);
     const links = linkCalls(fe, be);
     return text(renderLinks(links, unusedEndpoints(links, be), { onlyProblems: only_problems }));
   },
@@ -182,7 +185,7 @@ server.registerTool(
     },
   },
   async ({ frontend, backend, start, format }) => {
-    const [fe, be] = await Promise.all([frontendFor(frontend), graphFor(backend)]);
+    const [fe, be] = await Promise.all([frontendWith(frontend, backend), graphFor(backend)]);
     const flow = traceFlow(fe, be, start);
     const f = format ?? "both";
     const parts: string[] = [];
@@ -206,7 +209,7 @@ server.registerTool(
   async ({ frontend, backend, out }) => {
     const root = frontend ?? backend;
     if (!root) return text("Pass frontend and/or backend.");
-    const [fe, be] = await Promise.all([frontend ? frontendFor(frontend) : undefined, backend ? graphFor(backend) : undefined]);
+    const [fe, be] = await Promise.all([frontend ? (backend ? frontendWith(frontend, backend) : frontendFor(frontend)) : undefined, backend ? graphFor(backend) : undefined]);
     const model = buildDiagramModel(path.basename(path.resolve(root)), fe, be);
     const file = out ?? path.join(path.resolve(root), "flowtrace-diagram.html");
     await writeFile(file, renderDiagramHtml(model));

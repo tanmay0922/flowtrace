@@ -9,6 +9,7 @@
  */
 import type { Endpoint, FlowGraph } from "../graph/types.js";
 import type { ApiCall, FrontendIndex } from "../indexers/frontend.js";
+import { BACKENDS } from "../indexers/detect.js";
 import { normalizeUrl } from "./backend.js";
 import { linkCalls, type CallLink } from "./flow.js";
 
@@ -43,6 +44,8 @@ const unreadable = (s: Side) => [...(s.backend?.warnings ?? []), ...(s.frontend?
  * looks exactly like a clean project. Returns why, or undefined when there was something to check.
  */
 export function nothingToCompare(s: Side, calls: number): string | undefined {
+  if (s.frontend && !s.backend) return `no backend was found (looked for ${BACKENDS}). If it lives elsewhere, pass its path as the second argument`;
+  if (!s.frontend && !s.backend) return "no backend and no frontend calls were found";
   if (s.backend && !s.backend.endpoints.length) return `no ${s.backend.framework} routes were found in the backend`;
   if (s.frontend && s.backend && !calls) return "no HTTP calls were found in the frontend (flowtrace reads fetch, axios and Angular HttpClient)";
   return;
@@ -53,7 +56,8 @@ export const wiringProblems = (be?: FlowGraph): string[] => (be?.warnings ?? [])
 
 const endpointKey = (e: Pick<Endpoint, "method" | "path">) => `${e.method} /${normalizeUrl(e.path).join("/")}`;
 const label = (e: Pick<Endpoint, "method" | "path">) => `${e.method} ${e.path}`;
-const handlerKey = (e: Endpoint) => (e.handler ? `${e.handler.className}.${e.handler.method}` : undefined);
+const handlerKey = (e: Endpoint) => (e.handler?.hash ? `#${e.handler.hash}` : e.handler ? `${e.handler.className}.${e.handler.method}` : undefined);
+const samePath = (a: Endpoint, b: Endpoint) => normalizeUrl(a.path).join("/") === normalizeUrl(b.path).join("/");
 const urlKey = (c: ApiCall) => `${c.method} ${/^https?:\/\/[^/]+/i.exec(c.url)?.[0].toLowerCase() ?? ""}/${normalizeUrl(c.url).join("/")}`;
 const callKey = (c: ApiCall) => `${c.loc.file} ${urlKey(c)}`;
 const wiringKey = (w: string) => w.replace(/:\d+/g, "");
@@ -73,7 +77,6 @@ export function diffContract(base: Side, head: Side): ContractDiff {
   const link = (s: Side): CallLink[] => (s.frontend && s.backend ? linkCalls(s.frontend, s.backend) : []);
   const [baseLinks, headLinks] = [link(base), link(head)];
   const previous = indexPrevious(baseLinks, headLinks);
-  const ownHosts = new Set(headLinks.filter((l) => l.endpoint).map((l) => hostOf(l.call.url)));
 
   const breaks: Finding[] = [], unsure: Finding[] = [], preExisting: Finding[] = [], fixed: string[] = [];
 
@@ -84,15 +87,16 @@ export function diffContract(base: Side, head: Side): ContractDiff {
 
     if (l.status === "unmatched") {
       if (before?.endpoint) breaks.push(f(whyLost(before.endpoint, l)));
+      else if (before && l.unsure) continue;
       else if (before) preExisting.push(f(l.note ?? "no backend route"));
-      else if (c.unresolved.length || isExternal(c, ownHosts)) unsure.push(f(isExternal(c, ownHosts) ? "looks like a third-party URL; no backend route matches" : l.note ?? "URL could not be fully resolved"));
+      else if (c.unresolved.length || l.unsure) unsure.push(f(l.unsure ?? l.note ?? "URL could not be fully resolved"));
       else breaks.push(f(`this call is new or was changed, and ${l.note ?? "no backend route matches it"}`));
       continue;
     }
     if (before && !before.endpoint) fixed.push(`${c.method} ${c.url} (${at(c)}) now reaches ${label(l.endpoint!)}`);
     // Still "matched", but to something else: the route it used is gone and a looser match took over,
     // e.g. /orders/search now falling through to /orders/{id}, or /api/x moved to /v2/api/x.
-    if (before?.endpoint && !headKeys.has(endpointKey(before.endpoint))) {
+    if (before?.endpoint && !headKeys.has(endpointKey(before.endpoint)) && !samePath(before.endpoint, l.endpoint!)) {
       const now = l.endpoint!;
       const other = `${whyLost(before.endpoint, l)}. The closest remaining route is ${label(now)}, which is not the same one`;
       if (handlerKey(now) !== handlerKey(before.endpoint) || (!before.note && l.note)) breaks.push(f(other));
@@ -126,7 +130,7 @@ export function diffContract(base: Side, head: Side): ContractDiff {
 
   const renamedTo = new Set(renames.values());
   return {
-    ok: !breaks.length, breaks, unsure, preExisting, fixed, empty: nothingToCompare(head, headLinks.length),
+    ok: !breaks.length, breaks, unsure, preExisting, fixed, empty: nothingToCompare(head, headLinks.length) ?? (headLinks.length && headLinks.every((l) => l.unsure) ? "all frontend calls go to third-party or unknown URLs" : undefined),
     endpoints: {
       added: added.filter((e) => !renamedTo.has(e)).map(label),
       removed: removed.filter((e) => !renames.has(e)).map(label),
@@ -158,12 +162,6 @@ function indexPrevious(baseLinks: CallLink[], headLinks: CallLink[]) {
   const still = new Set(headLinks.map((l) => callKey(l.call)));
   const moved = new Map(baseLinks.filter((l) => !still.has(callKey(l.call))).map((l) => [urlKey(l.call), l]));
   return (c: ApiCall): CallLink | undefined => byCall.get(callKey(c)) ?? moved.get(urlKey(c));
-}
-
-const hostOf = (url: string) => /^https?:\/\/([^/]+)/i.exec(url)?.[1].toLowerCase();
-function isExternal(c: ApiCall, own: Set<string | undefined>): boolean {
-  const h = hostOf(c.url);
-  return !!h && !own.has(h) && !/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:|$)/.test(h) && !h.includes("{");
 }
 
 /** Components that end up making this call, following service / hook callers upwards. */

@@ -1,8 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { listFiles } from "./files.js";
+import { nextRouteFile } from "./next-routes.js";
 
-export type BackendKind = "spring" | "express" | "django";
+export type BackendKind = "spring" | "express" | "django" | "next";
+export const BACKENDS = "Spring Boot, Express, Django or Next.js API routes";
 
 export interface Detected {
   backend?: BackendKind;
@@ -22,17 +24,19 @@ export async function detectProject(root: string): Promise<Detected> {
   else if (files.some((f) => /(^|\/)manage\.py$/.test(f)) || files.some((f) => /(^|\/)settings\.py$/.test(f) && /ROOT_URLCONF/.test(read(root, f)))) backend = "django";
   else if (files.some((f) => /\.(c|m)?[jt]s$/.test(f) && !f.includes("node_modules") && /\bexpress\s*\(\s*\)/.test(read(root, f)) && /require\(\s*['"]express['"]\s*\)|from\s+['"]express['"]/.test(read(root, f)))) backend = "express";
 
-  let maybeFrontend = false;
   const pkgs = files.filter((f) => /(^|\/)package\.json$/.test(f) && !f.includes("node_modules"));
+  let maybeFrontend = false, usesNext = files.some((f) => /(^|\/)next\.config\.[cm]?[jt]s$/.test(f));
   for (const p of pkgs) {
     try {
       const j = JSON.parse(read(root, p));
       if (FE_DEPS.some((d) => j.dependencies?.[d] || j.devDependencies?.[d])) maybeFrontend = true;
+      if (j.dependencies?.next || j.devDependencies?.next) usesNext = true;
     } catch { /* ignore */ }
   }
+  if (!backend && usesNext && files.some((f) => nextRouteFile(f))) backend = "next";
   // JS/TS files that aren't the Spring/Django backend: worth a frontend scan
   if (!maybeFrontend && backend !== "spring" && backend !== "django" && pkgs.length) maybeFrontend = true;
-  if (!backend && !pkgs.length) throw new Error(`Can't tell what ${root} is: no Spring/Django/Express backend and no package.json.`);
+  if (!backend && !pkgs.length) throw new Error(`Can't tell what ${root} is: no Spring/Django/Express/Next.js backend and no package.json.`);
   return { backend, maybeFrontend };
 }
 

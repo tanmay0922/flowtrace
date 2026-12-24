@@ -2,17 +2,17 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.tanmay0922/flowtrace",
   "title": "flowtrace",
-  "description": "Tells coding agents which screens an API change broke. Spring Boot, Express, Django backends.",
+  "description": "Tells coding agents which screens an API change broke. Spring Boot, Express, Django, Next.js.",
   "repository": {
     "url": "https://github.com/tanmay0922/flowtrace",
     "source": "github"
   },
-  "version": "0.7.0",
+  "version": "0.8.0",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "flowtrace-mcp",
-      "version": "0.7.0",
+      "version": "0.8.0",
       "transport": {
         "type": "stdio"
       }

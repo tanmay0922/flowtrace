@@ -4,7 +4,7 @@
  */
 import type { FlowGraph, Endpoint } from "../graph/types.js";
 import type { ApiCall, FrontendIndex, Unit } from "../indexers/frontend.js";
-import { matchEndpoint, normalizeUrl, traceEndpoint, type Trace } from "./backend.js";
+import { staticCount, matchEndpoint, normalizeUrl, traceEndpoint, type Trace } from "./backend.js";
 
 export interface CallLink {
   call: ApiCall;
@@ -13,22 +13,33 @@ export interface CallLink {
   status: "matched" | "ambiguous" | "unmatched";
   note?: string;
   alternatives?: string[];
+  /** Unmatched, but probably not a mistake: a third-party URL, or a base URL that can't be read from the code. */
+  unsure?: string;
 }
+
+/** Calls worth failing a build over. */
+export const isDrift = (l: CallLink) => l.status !== "matched" && !l.unsure;
 
 export const MIN_SCORE = 0.6;
 
 export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
-  return fe.apiCalls.map((call) => {
-    const ms = matchEndpoint(be, call.url, call.method === "UNKNOWN" ? undefined : call.method).filter((m) => m.score >= MIN_SCORE);
+  // A Next.js frontend and its API share an origin, so "/users" is exactly /users and never /api/users.
+  // (And api.vercel.com/…/domains/{id} is not our /api/domains/{id}.)
+  const exact = (call: ApiCall) => be.framework === "next" && /^(\/|https?:)/.test(call.url);
+  const links = fe.apiCalls.map((call): CallLink => {
+    // fetch(url): with nothing literal to go on, any match would be made up
+    if (normalizeUrl(call.url).every((s) => s === "*") && /\{/.test(call.url)) return { call, score: 0, status: "unmatched", note: "the whole URL is only known at run time", unsure: "the whole URL is only known at run time" };
+    const ms = matchEndpoint(be, call.url, call.method === "UNKNOWN" ? undefined : call.method).filter((m) => m.score >= MIN_SCORE && (!exact(call) || m.reason === "full path match"));
     if (!ms.length) {
-      const anyMethod = call.method !== "UNKNOWN" ? matchEndpoint(be, call.url).filter((m) => m.score >= MIN_SCORE) : [];
+      const anyMethod = call.method !== "UNKNOWN" ? matchEndpoint(be, call.url).filter((m) => m.score >= MIN_SCORE && (!exact(call) || m.reason === "full path match")) : [];
       const note = anyMethod.length
         ? `path exists but not for ${call.method} (backend has ${[...new Set(anyMethod.map((m) => m.endpoint.method))].join(", ")})`
         : call.unresolved.length ? `base URL not resolved (${call.unresolved.join(", ")})` : "no backend route with this path";
       return { call, score: 0, status: "unmatched", note: explainMiss(call, be) ?? note };
     }
     const [best, ...rest] = ms;
-    const ties = rest.filter((r) => r.score === best.score && r.endpoint.path !== best.endpoint.path);
+    // /logs/count beats /logs/{id}: every router here prefers the literal segment
+    const ties = rest.filter((r) => r.score === best.score && r.endpoint.path !== best.endpoint.path && (r.reason === "full path match") === (best.reason === "full path match") && staticCount(r.endpoint) === staticCount(best.endpoint));
     return {
       call, endpoint: best.endpoint, score: best.score,
       status: ties.length ? "ambiguous" : "matched",
@@ -36,12 +47,47 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
       alternatives: ties.length ? ties.map((t) => t.endpoint.id) : undefined,
     };
   });
+  const own = new Set(links.filter((l) => l.endpoint).map((l) => hostOf(l.call.url)));
+  for (const l of links) {
+    if (l.status === "ambiguous" && be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")})`;
+    if (l.status !== "unmatched") continue;
+    if (isExternal(l.call.url, own)) l.unsure = "looks like a third-party URL";
+    else if (be.framework === "next" && /^https?:\/\/[^/]*\{/.test(l.call.url)) l.unsure = "the host is only known at run time";
+    else if (runtimeSegment(l.call, be)) l.unsure = "part of the path is only known at run time";
+    else if (be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")}), so this may go to another server`;
+  }
+  return links;
+}
+
+/**
+ * `/workflows/${id}/${action}` may well be /workflows/{id}/pause. True when some route fits once
+ * variables may stand for words too — but not for ones that are plainly an identifier (`${orderId}`).
+ */
+function runtimeSegment(call: ApiCall, be: FlowGraph): boolean {
+  const raw = call.url.replace(/^https?:\/\/[^/]+/i, "").split(/[?#]/)[0].split("/").filter(Boolean);
+  const segs = normalizeUrl(call.url);
+  const names = raw.slice(raw.length - segs.length);
+  if (names.length !== segs.length) return false;
+  return be.endpoints.some((e) => {
+    if (call.method !== "UNKNOWN" && e.method !== call.method && e.method !== "ANY") return false;
+    const r = e.path.split("/").filter(Boolean);
+    if (r.length !== segs.length) return false;
+    return r.every((x, i) => /^\{.+\}$/.test(x) || x === segs[i] || (segs[i] === "*" && !/(id|slug|key|token|name)\}?$/i.test(names[i])));
+  });
+}
+
+const hostOf = (url: string) => /^https?:\/\/([^/]+)/i.exec(url)?.[1].toLowerCase();
+function isExternal(url: string, own: Set<string | undefined>): boolean {
+  const h = hostOf(url);
+  return !!h && !own.has(h) && !/^(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:|$)/.test(h) && !h.includes("{");
 }
 
 /** Backend endpoints no call in this frontend reaches (library routes like allauth's are left out). */
 export function unusedEndpoints(links: CallLink[], be: FlowGraph): Endpoint[] {
   const used = new Set(links.filter((l) => l.endpoint).map((l) => l.endpoint!.id));
-  return be.endpoints.filter((e) => !used.has(e.id) && e.method !== "ANY" && e.source !== "library");
+  // the verb is decided at run time (isEdit ? "PUT" : "POST"): count every verb on that path as used
+  const anyVerb = new Set(links.filter((l) => l.endpoint && l.call.method === "UNKNOWN").map((l) => l.endpoint!.path));
+  return be.endpoints.filter((e) => !used.has(e.id) && !anyVerb.has(e.path) && e.method !== "ANY" && e.source !== "library");
 }
 
 /**
@@ -200,12 +246,12 @@ function dtoFields(d?: Record<string, unknown>): string {
 export function renderLinks(all: CallLink[], unused: Endpoint[], opts: { onlyProblems?: boolean } = {}): string {
   const out: string[] = [];
   const ok = all.filter((l) => l.status === "matched").length;
-  out.push(`${all.length} frontend calls: ${ok} matched, ${all.filter((l) => l.status === "ambiguous").length} ambiguous, ${all.filter((l) => l.status === "unmatched").length} unmatched\n`);
-  const links = opts.onlyProblems ? all.filter((l) => l.status !== "matched") : all;
+  out.push(`${all.length} frontend calls: ${ok} matched, ${all.filter((l) => l.status === "ambiguous").length} ambiguous, ${all.filter((l) => l.status === "unmatched" && !l.unsure).length} unmatched${all.some((l) => l.unsure) ? `, ${all.filter((l) => l.unsure).length} not checked` : ""}\n`);
+  const links = opts.onlyProblems ? all.filter(isDrift) : all;
   if (opts.onlyProblems && !links.length) out.push("No problems: every call reaches a backend route.");
   for (const l of links) {
-    const mark = l.status === "matched" ? "✓" : l.status === "ambiguous" ? "⚠" : "✗";
-    const target = l.endpoint ? `${l.endpoint.id} → ${l.endpoint.handler?.className}.${l.endpoint.handler?.method}` : l.note;
+    const mark = l.status === "matched" ? "✓" : l.status === "ambiguous" ? "⚠" : l.unsure ? "?" : "✗";
+    const target = l.endpoint ? `${l.endpoint.id} → ${l.endpoint.handler ? `${l.endpoint.handler.className}.${l.endpoint.handler.method}` : "(no handler in this repo)"}` : l.unsure ?? l.note;
     out.push(`${mark} ${l.call.method.padEnd(6)} ${l.call.url}\n    ${short(l.call.loc.file)}:${l.call.loc.line}  ⇒ ${target}`);
   }
   if (unused.length) {

@@ -63,12 +63,12 @@ export interface Endpoint {
   appPath?: string;
   /** Interceptors / filters that run before the controller for this route. */
   before?: { kind: "interceptor" | "filter" | "middleware" | "permission"; className: string; method: string; methodId?: string; pattern: string }[];
-  handler?: { className: string; method: string; loc: Location };
+  handler?: { className: string; method: string; loc: Location; /** fingerprint of the code, to recognise a handler whose file moved */ hash?: string };
   params: Param[];
   requestBody?: string;       // DTO type name
   responseType?: string;      // unwrapped (ResponseEntity<List<X>> -> List<X>)
   /** Where the route definition came from. */
-  source: "annotation" | "interface-annotation" | "openapi" | "express" | "django" | "library";
+  source: "annotation" | "interface-annotation" | "openapi" | "express" | "django" | "next" | "library";
   confidence: number;
   security?: string;          // e.g. @PreAuthorize expression
 }
@@ -85,7 +85,7 @@ export interface Param {
 
 export interface FlowGraph {
   version: 1;
-  /** "spring" | "express" | "django" */
+  /** "spring" | "express" | "django" | "next" */
   framework?: string;
   root: string;
   /** Source files that belong to the backend (so a mixed repo's frontend indexer can skip them). */

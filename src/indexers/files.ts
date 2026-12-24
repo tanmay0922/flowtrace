@@ -8,7 +8,7 @@ export async function listFiles(root: string): Promise<string[]> {
   const out: string[] = [];
   async function rec(dir: string) {
     for (const e of await readdir(dir, { withFileTypes: true })) {
-      if (e.name.startsWith(".") && e.name !== ".") { if (SKIP.has(e.name) || e.isDirectory()) continue; }
+      if (e.name.startsWith(".") && e.name !== ".") { if (SKIP.has(e.name) || (e.isDirectory() && e.name !== ".well-known")) continue; }
       if (SKIP.has(e.name)) continue;
       const abs = path.join(dir, e.name);
       if (e.isDirectory()) await rec(abs);

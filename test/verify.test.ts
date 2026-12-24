@@ -185,7 +185,7 @@ test("verify: deleting the server's entry point breaks every call instead of cra
   rmSync(path.join(dir, "server.js"));
   const { diff } = await verifyChange(args);
   assert.equal(diff.breaks.filter((f) => f.kind === "call").length, 2);
-  assert.ok(diff.breaks.some((f) => f.kind === "wiring" && /no Spring Boot, Express or Django app is left/.test(f.detail)));
+  assert.ok(diff.breaks.some((f) => f.kind === "wiring" && /no Spring Boot, .* left in this folder/.test(f.detail)));
 });
 
 test("verify: code in a git submodule is part of the old version too", async (t) => {

@@ -68,8 +68,14 @@ export async function parseSource(lang: Lang, src: string): Promise<SyntaxNode> 
 
 /** Depth-first walk yielding every named descendant (including the node itself). */
 export function* walk(node: SyntaxNode): Generator<SyntaxNode> {
-  yield node;
-  for (const child of node.namedChildren) yield* walk(child);
+  // an explicit stack: nested generators cost O(depth) per node, which dominated on large repos
+  const stack = [node];
+  while (stack.length) {
+    const n = stack.pop()!;
+    yield n;
+    const kids = n.namedChildren;
+    for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+  }
 }
 
 export function childOfType(node: SyntaxNode, type: string): SyntaxNode | undefined {

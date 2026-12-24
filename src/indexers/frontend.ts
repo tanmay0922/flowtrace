@@ -81,7 +81,7 @@ interface FileCtx {
 type Part = { lit: string } | { v: string };
 
 const HTTP_VERBS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
-const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|docs|scripts|tools|public|static)\//;
+const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|playwright|docs|scripts|tools|public|static)\//;
 
 export const indexFrontend = (rootDir: string, opts: { exclude?: string[] } = {}): Promise<FrontendIndex> => withTrees(() => indexFrontendFiles(rootDir, opts));
 
@@ -216,18 +216,32 @@ function resolveModule(fromFile: string, spec: string, allFiles: string[], alias
   else for (const [prefix, repl] of aliases) if (spec.startsWith(prefix)) { target = path.posix.normalize(repl + spec.slice(prefix.length)); break; }
   if (!target) return spec; // package import, e.g. "axios"
   const exts = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
-  for (const e of exts) if (allFiles.includes(target + e)) return target + e;
+  const known = asSet(allFiles);
+  for (const e of exts) if (known.has(target + e)) return target + e;
   return target;
 }
 
-async function readPathAliases(root: string): Promise<[string, string][]> {
+const sets = new WeakMap<string[], Set<string>>();
+function asSet(files: string[]): Set<string> {
+  let s = sets.get(files);
+  if (!s) sets.set(files, (s = new Set(files)));
+  return s;
+}
+
+/** JSON with comments and trailing commas. Strings are matched first: "@/*" and "**\/*.ts" are not comments. */
+export function parseJsonc(src: string): any {
+  const bare = src.replace(/^\uFEFF/, "").replace(/("(?:\\.|[^"\\])*")|\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, (_, str) => str ?? "");
+  return JSON.parse(bare.replace(/("(?:\\.|[^"\\])*")|,(?=\s*[}\]])/g, (_, str) => str ?? ""));
+}
+
+export async function readPathAliases(root: string): Promise<[string, string][]> {
   const out: [string, string][] = [];
   for (const name of ["tsconfig.json", "tsconfig.app.json", "jsconfig.json"]) {
     const p = path.join(root, name);
     if (!existsSync(p)) continue;
     try {
       // tolerate comments / trailing commas
-      const json = JSON.parse((await readFile(p, "utf8")).replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, "").replace(/,(\s*[}\]])/g, "$1"));
+      const json = parseJsonc(await readFile(p, "utf8"));
       const base = json.compilerOptions?.baseUrl ?? ".";
       for (const [k, v] of Object.entries<string[]>(json.compilerOptions?.paths ?? {})) {
         if (!v[0]) continue;
@@ -333,8 +347,16 @@ class Indexer {
     if (fnExpr.type === "identifier" && fnExpr.text === "fetch" && !s.ctx.imports.has("fetch")) {
       client = "fetch";
       urlNode = args[0];
-      const m = args[1]?.type === "object" ? objProp(args[1], "method") : undefined;
-      method = m ? (unquoteJs(m.text).toUpperCase() as HttpMethod) : "GET";
+      // fetch(url, options): the verb is only known when it's written right here
+      method = !args[1] ? "GET" : args[1].type === "object" ? methodFromObj(args[1]) : "UNKNOWN";
+    } else if (fnExpr.type === "identifier" && /^swr(\/|$)/.test(s.ctx.imports.get(fnExpr.text)?.from ?? "")) {
+      // useSWR('/api/x', fetcher), useSWR(id ? `/api/x/${id}` : null, fetcher)
+      let key = args[0];
+      if (key?.type === "ternary_expression") key = [key.childForFieldName("consequence"), key.childForFieldName("alternative")].find((x) => x && /string/.test(x.type)) ?? key;
+      if (key?.type === "binary_expression" && key.childForFieldName("operator")?.text === "&&") key = key.childForFieldName("right") ?? key;
+      if (!key || !/string$/.test(key.type) || !/^["'`]\//.test(key.text)) return;
+      client = "fetch"; urlNode = key;
+      method = /mutation/.test(s.ctx.imports.get(fnExpr.text)!.from) ? "UNKNOWN" : "GET";
     } else if (fnExpr.type === "member_expression") {
       const obj = fnExpr.childForFieldName("object")!;
       const prop = fnExpr.childForFieldName("property")?.text ?? "";
@@ -432,7 +454,13 @@ class Indexer {
       case "as_expression": case "non_null_expression": case "satisfies_expression":
         return this.evalStr(n.namedChildren[0], s, depth + 1);
       case "binary_expression": {
-        if (n.childForFieldName("operator")?.text !== "+") return [{ v: n.text }];
+        const op = n.childForFieldName("operator")?.text;
+        if (op === "??" || op === "||") {
+          // process.env.BASE ?? "": the real value if it's known, else the written default
+          const left = this.evalStr(n.childForFieldName("left"), s, depth + 1);
+          return left.every((p) => "lit" in p) ? left : this.evalStr(n.childForFieldName("right"), s, depth + 1);
+        }
+        if (op !== "+") return [{ v: n.text }];
         return [...this.evalStr(n.childForFieldName("left"), s, depth + 1), ...this.evalStr(n.childForFieldName("right"), s, depth + 1)];
       }
       case "member_expression": return this.evalMember(n, s, depth);
@@ -606,7 +634,7 @@ function objProp(obj: SyntaxNode, key: string): SyntaxNode | undefined {
 
 function methodFromObj(obj: SyntaxNode): HttpMethod | "UNKNOWN" {
   const m = objProp(obj, "method");
-  if (!m) return "GET";
+  if (!m) return obj.namedChildren.some((c) => c.type === "spread_element") ? "UNKNOWN" : "GET";
   return m.type === "string" ? (unquoteJs(m.text).toUpperCase() as HttpMethod) : "UNKNOWN";
 }
 

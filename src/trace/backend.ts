@@ -17,7 +17,14 @@ export function matchEndpoint(g: FlowGraph, url: string, method?: string): Endpo
   const out: EndpointMatch[] = [];
   for (const e of g.endpoints) {
     if (method && e.method !== method.toUpperCase() && e.method !== "ANY") continue;
-    const eSegs = e.path.split("/").filter(Boolean);
+    let eSegs = e.path.split("/").filter(Boolean);
+    // Next.js catch-all: [...slug] takes one or more segments, [[...slug]] zero or more
+    const rest = /^\{\.\.\.\w+(\?)?\}$/.exec(eSegs[eSegs.length - 1] ?? "");
+    if (rest) {
+      const fixed = eSegs.slice(0, -1);
+      if (segs.length < fixed.length + (rest[1] ? 0 : 1)) continue;
+      eSegs = [...fixed, ...segs.slice(fixed.length).map(() => "{rest}")];
+    }
     if (segs.length > eSegs.length) continue;
     const tail = eSegs.slice(eSegs.length - segs.length);
     let ok = true, exactStatic = 0;
@@ -31,14 +38,16 @@ export function matchEndpoint(g: FlowGraph, url: string, method?: string): Endpo
     }
     if (!ok) continue;
     const full = segs.length === eSegs.length;
-    const score = Math.min(1, 0.5 + 0.1 * exactStatic + (full ? 0.2 : 0) + (method ? 0.1 : 0));
+    // "openapi.json" is not a suffix match for /x/{id}/{file}: some real word has to agree
+    if (!full && !exactStatic) continue;
+    const score = Math.min(1, 0.5 + 0.1 * exactStatic + (full ? 0.2 : 0) + (method ? 0.1 : 0)) - (rest ? 0.05 : 0);
     out.push({ endpoint: e, score: +score.toFixed(2), reason: full ? "full path match" : `suffix match (missing prefix /${eSegs.slice(0, eSegs.length - segs.length).join("/")})` });
   }
   // Prefer matches with more literal segments, e.g. /owners/new over /owners/{id}
   return out.sort((a, b) => b.score - a.score || staticCount(b.endpoint) - staticCount(a.endpoint));
 }
 
-function staticCount(e: Endpoint) { return e.path.split("/").filter((s) => s && !s.startsWith("{")).length; }
+export function staticCount(e: Endpoint) { return e.path.split("/").filter((s) => s && !s.startsWith("{")).length; }
 
 /** -> list of segments; template variables of any style become "*" */
 export function normalizeUrl(url: string): string[] {
@@ -48,6 +57,8 @@ export function normalizeUrl(url: string): string[] {
   u = u.split(/[?#]/)[0];
   return u.split("/").filter(Boolean)
     .map((s) => (/^(\{.+\}|:.+|\*)$/.test(s) ? "*" : s))
+    // `/users${query}`: a variable glued to the end of the last word is a query string, not a segment
+    .map((s, i, arr) => (i === arr.length - 1 ? s.replace(/(\w)(\{[^{}]*\}|\*)$/, "$1") : s))
     // a leading "*" is usually a base-URL variable, not a path param
     .filter((s, i, arr) => !(i === 0 && s === "*" && arr.length > 1));
 }

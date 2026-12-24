@@ -6,14 +6,15 @@ import { endpointSequence, flowSequence, buildDiagramModel } from "./render/merm
 import { renderDiagramHtml, renderDiagramMarkdown } from "./render/html.js";
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { indexProject } from "./indexers/project.js";
-import { loadFrontend } from "./graph/store.js";
+import { BACKENDS } from "./indexers/detect.js";
+import { indexFrontendOnly, indexProject } from "./indexers/project.js";
+import { loadFrontend, saveFrontend } from "./graph/store.js";
 import type { FlowGraph } from "./graph/types.js";
 import type { FrontendIndex } from "./indexers/frontend.js";
 import { VERSION } from "./version.js";
 import { nothingToCompare, renderDiff, wiringProblems } from "./trace/diff.js";
 import { verifyChange } from "./trace/verify.js";
-import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "./trace/flow.js";
+import { isDrift, linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "./trace/flow.js";
 
 const program = new Command();
 program.name("flowtrace").description("Trace how a frontend talks to the backend.").version(VERSION);
@@ -93,15 +94,15 @@ program
 async function backendOf(dir: string, cached?: boolean): Promise<FlowGraph> {
   if (cached) { try { return await loadGraph(dir); } catch { /* fall through */ } }
   const res = await indexProject(dir);
-  if (!res.backend) throw new Error(`No backend (Spring Boot / Express / Django) found in ${dir}`);
+  if (!res.backend) throw new Error(`No backend (${BACKENDS}) found in ${dir}`);
   return res.backend;
 }
 
 async function frontendOf(dir: string, cached?: boolean): Promise<FrontendIndex> {
   if (cached) { try { return await loadFrontend(dir); } catch { /* fall through */ } }
-  const res = await indexProject(dir);
-  if (!res.frontend) throw new Error(`No frontend (HTTP calls / components) found in ${dir}`);
-  return res.frontend;
+  const fe = await indexFrontendOnly(dir);
+  await saveFrontend(fe);
+  return fe;
 }
 
 /** One path = frontend and backend live in the same repo. */
@@ -158,22 +159,27 @@ program
     const fe = res.frontend;
     const wiring = wiringProblems(be);
     const links = fe && be ? linkCalls(fe, be) : [];
-    const drift = links.filter((l) => l.status !== "matched");
+    const drift = links.filter(isDrift);
+    const skipped = links.filter((l) => l.unsure);
     const unread = [...(be?.warnings ?? []), ...(fe?.warnings ?? [])].filter((w) => w.startsWith("parse failed"));
-    const ok = !wiring.length && !drift.length && !unread.length;
-    const empty = nothingToCompare({ backend: be, frontend: fe }, links.length);
+    const empty = nothingToCompare({ backend: be, frontend: fe }, links.length)
+      ?? (links.length && skipped.length === links.length ? `all ${links.length} frontend calls go to third-party or unknown URLs` : undefined);
+    // a gate that looked at nothing must not be green
+    const ok = !wiring.length && !drift.length && !unread.length && !empty;
     if (opts.json) {
       console.log(JSON.stringify({
         ok, backend: be?.framework, endpoints: be?.endpoints.length ?? 0, frontendCalls: links.length,
-        ...(empty && { empty }), unread, wiring, drift: drift.map((l) => ({ method: l.call.method, url: l.call.url, at: `${l.call.loc.file}:${l.call.loc.line}`, status: l.status, reason: l.note ?? l.alternatives?.join(" | ") })),
+        ...(empty && { empty }), unread, wiring, notChecked: skipped.map((l) => ({ method: l.call.method, url: l.call.url, at: `${l.call.loc.file}:${l.call.loc.line}`, reason: l.unsure })), drift: drift.map((l) => ({ method: l.call.method, url: l.call.url, at: `${l.call.loc.file}:${l.call.loc.line}`, status: l.status, reason: l.note ?? l.alternatives?.join(" | ") })),
       }, null, 2));
     } else {
-      const parts = [be && `${be.framework}: ${be.endpoints.length} endpoints`, fe && be && `${links.length} frontend calls`].filter(Boolean);
-      console.log(`flowtrace check — ${parts.join(", ") || "nothing to check"}`);
+      const parts = [be && `${be.framework}: ${be.endpoints.length} endpoints`, fe && be && `${links.length} frontend calls${skipped.length ? ` (${links.length - skipped.length} checked)` : ""}`].filter(Boolean);
+      console.log(`flowtrace check — ${parts.join(", ") || "no backend found"}`);
       for (const w of wiring) console.log(`  ✗ wiring: ${w}`);
       for (const l of drift) console.log(`  ✗ ${l.call.method} ${l.call.url}  (${l.call.loc.file}:${l.call.loc.line})\n      ${l.note ?? `ambiguous: ${l.alternatives?.join(" | ")}`}`);
       for (const w of unread) console.log(`  ✗ ${w}`);
-      console.log(ok && empty ? `  ? nothing was checked: ${empty}` : ok ? "  ✓ no problems" : `  ${wiring.length + drift.length + unread.length} problem(s)`);
+      if (skipped.length) console.log(`  ? ${skipped.length} call${skipped.length > 1 ? "s" : ""} not checked (third-party or unknown base URL): ${[...new Set(skipped.map((l) => l.call.url))].slice(0, 3).join(", ")}${skipped.length > 3 ? ", …" : ""}`);
+      if (empty) console.log(`  ✗ nothing was checked: ${empty}`);
+      else console.log(ok ? "  ✓ no problems" : `  ${wiring.length + drift.length + unread.length} problem(s)`);
     }
     if (!ok && !opts.warnOnly) process.exitCode = 1;
   });

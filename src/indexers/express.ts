@@ -16,14 +16,14 @@ import { sqlTables, looksLikeSql } from "./sql.js";
 import type { Endpoint, FlowGraph, GraphEdge, GraphNode, HttpMethod } from "../graph/types.js";
 
 const VERBS = new Set(["get", "post", "put", "patch", "delete", "all", "head", "options"]);
-const READ_OPS = new Set(["find", "findOne", "findById", "findAll", "findByPk", "findAndCountAll", "findMany", "findFirst", "findUnique",
+const READ_OPS = new Set(["find", "findOne", "findById", "findAll", "findByPk", "findAndCountAll", "findMany", "findFirst", "findUnique", "findUniqueOrThrow", "findFirstOrThrow", "groupBy",
   "count", "countDocuments", "estimatedDocumentCount", "aggregate", "exists", "distinct", "findOrCreate"]);
 const WRITE_OPS = new Set(["create", "save", "insertMany", "updateOne", "updateMany", "findByIdAndUpdate", "findOneAndUpdate", "update",
   "upsert", "destroy", "deleteOne", "deleteMany", "findByIdAndDelete", "findOneAndDelete", "findByIdAndRemove", "remove", "bulkCreate",
-  "increment", "decrement", "replaceOne", "createMany", "delete"]);
+  "increment", "decrement", "replaceOne", "createMany", "createManyAndReturn", "updateManyAndReturn", "delete"]);
 const SKIP_DIR = /(^|\/)(node_modules|dist|build|coverage|public|static|client|frontend|web|src\/components|src\/pages|app\/\(|__tests__|test|tests)\//;
 
-interface Mod {
+export interface Mod {
   file: string;
   src: string;
   root: SyntaxNode;
@@ -36,13 +36,18 @@ interface Mod {
   apps: Set<string>;                           // local vars holding express()
   models: Map<string, Model>;                  // local var -> model
   locals: Map<string, SyntaxNode>;             // other top-level consts
+  classes: Map<string, SyntaxNode>;
+  /** `export { a as b } from './x'` — exported name -> where it really lives */
+  reexports: Map<string, { file?: string; member: string }>;
+  /** `export * from './x'` */
+  stars: string[];
 }
 
-interface Model { name: string; table: string; via: "mongoose" | "sequelize" | "prisma"; columns: Record<string, string>; file: string; line: number }
+export interface Model { name: string; table: string; via: "mongoose" | "sequelize" | "prisma"; columns: Record<string, string>; file: string; line: number }
 
 interface Reg { kind: "route" | "use"; method?: HttpMethod; path: string; args: SyntaxNode[]; line: number; pos: number }
 
-type Fn = { id: string; name: string; mod: Mod; node: SyntaxNode; role: string };
+export type Fn = { id: string; name: string; mod: Mod; node: SyntaxNode; role: string };
 
 export const indexExpressBackend = (rootDir: string): Promise<FlowGraph> => withTrees(() => indexExpressBackendFiles(rootDir));
 
@@ -55,23 +60,23 @@ async function indexExpressBackendFiles(rootDir: string): Promise<FlowGraph> {
   return ix.run();
 }
 
-class ExpressIndexer {
-  private mods = new Map<string, Mod>();
-  private nodes = new Map<string, GraphNode>();
-  private edges: GraphEdge[] = [];
-  private endpoints: Endpoint[] = [];
-  private fns = new Map<string, Fn>();
-  private scanned = new Set<string>();
-  private allModels: Model[] = [];
-  private mountedRouters = new Set<string>(); // "file#var"
-  private usedFiles = new Set<string>();
+export class ExpressIndexer {
+  protected mods = new Map<string, Mod>();
+  protected nodes = new Map<string, GraphNode>();
+  protected edges: GraphEdge[] = [];
+  protected endpoints: Endpoint[] = [];
+  protected fns = new Map<string, Fn>();
+  protected scanned = new Set<string>();
+  protected allModels: Model[] = [];
+  protected mountedRouters = new Set<string>(); // "file#var"
+  protected usedFiles = new Set<string>();
 
   /** Frontend-ish files (jsx/tsx) we don't parse but must not report as missing. */
-  private extra = new Set<string>();
-  private warned = new Map<string, string>(); // "file|spec" -> message
-  private unreachable: NonNullable<FlowGraph["unreachable"]> = [];
+  protected extra = new Set<string>();
+  protected warned = new Map<string, string>(); // "file|spec" -> message
+  protected unreachable: NonNullable<FlowGraph["unreachable"]> = [];
 
-  constructor(private root: string, private files: string[], private warnings: string[], allFiles: string[] = []) {
+  constructor(protected root: string, protected files: string[], protected warnings: string[], allFiles: string[] = []) {
     for (const f of allFiles) if (/\.(jsx|tsx)$/.test(f)) this.extra.add(f);
   }
 
@@ -123,10 +128,10 @@ class ExpressIndexer {
 
   /* ---------------- parsing ---------------- */
 
-  private async parse(file: string): Promise<Mod> {
+  protected async parse(file: string): Promise<Mod> {
     const src = await readFile(path.join(this.root, file), "utf8");
-    const root = await parseSource(file.endsWith(".ts") ? "typescript" : "javascript", src);
-    const m: Mod = { file, src, root, requires: new Map(), functions: new Map(), exports: new Map(), routers: new Set(), apps: new Set(), models: new Map(), locals: new Map() };
+    const root = await parseSource(file.endsWith(".tsx") ? "tsx" : /\.[cm]?ts$/.test(file) ? "typescript" : "javascript", src);
+    const m: Mod = { file, src, root, requires: new Map(), functions: new Map(), exports: new Map(), routers: new Set(), apps: new Set(), models: new Map(), locals: new Map(), classes: new Map(), reexports: new Map(), stars: [] };
 
     for (const stmt of root.namedChildren) {
       // ESM imports
@@ -142,6 +147,22 @@ class ExpressIndexer {
           }
         }
         continue;
+      }
+      if (stmt.type === "export_statement") {
+        const spec = stmt.childForFieldName("source");
+        const target = spec ? this.resolve(file, unq(spec.text)) : undefined;
+        const clause = stmt.namedChildren.find((c) => c.type === "export_clause");
+        if (clause) {
+          for (const sp of clause.namedChildren) {
+            const name = sp.childForFieldName("name");
+            if (!name) continue;
+            const as = sp.childForFieldName("alias")?.text ?? name.text;
+            if (spec) m.reexports.set(as, { file: target, member: name.text });
+            else m.exports.set(as, name);
+          }
+          continue;
+        }
+        if (spec) { if (target) m.stars.push(target); continue; }
       }
       const decl = stmt.type === "export_statement" ? (stmt.childForFieldName("declaration") ?? stmt.childForFieldName("value") ?? stmt.namedChildren[0]) : stmt;
       if (!decl) continue;
@@ -179,8 +200,9 @@ class ExpressIndexer {
           if (stmt.type === "export_statement") m.exports.set(n, val);
         }
       }
-      if (decl.type === "class_declaration") {
+      if (decl.type === "class_declaration" || decl.type === "abstract_class_declaration" || decl.type === "class") {
         const n = decl.childForFieldName("name")?.text;
+        if (n) { m.classes.set(n, decl); if (stmt.type === "export_statement") m.exports.set(n, decl); }
         if (n && /extends\s+(Model|Sequelize\.Model)\b/.test(decl.text)) {
           const opts = findCall(root, (c) => calleeText(c) === `${n}.init`)?.childForFieldName("arguments")?.namedChildren;
           m.models.set(n, { name: n, table: tableOpt(opts?.[1]) ?? pluralize(n), via: "sequelize", columns: objKeys(opts?.[0]), file, line: decl.startPosition.row + 1 });
@@ -211,7 +233,7 @@ class ExpressIndexer {
     return m;
   }
 
-  private modelFrom(val: SyntaxNode, m: Mod, local: string, line: number): Model | undefined {
+  protected modelFrom(val: SyntaxNode, m: Mod, local: string, line: number): Model | undefined {
     const call = val.type === "await_expression" ? val.namedChildren[0] : val;
     if (call?.type !== "call_expression") return;
     const callee = calleeText(call);
@@ -231,7 +253,7 @@ class ExpressIndexer {
     return;
   }
 
-  private resolve(from: string, spec: string): string | undefined {
+  protected resolve(from: string, spec: string): string | undefined {
     if (!spec.startsWith(".")) return undefined;
     const base = path.posix.normalize(path.posix.join(path.posix.dirname(from), spec));
     for (const e of ["", ".js", ".ts", ".cjs", ".mjs", ".jsx", ".tsx", "/index.js", "/index.ts", "/index.jsx", "/index.tsx"]) if (this.files.includes(base + e) || this.extra.has(base + e)) return base + e;
@@ -240,7 +262,7 @@ class ExpressIndexer {
 
   /* ---------------- routing ---------------- */
 
-  private registrations(m: Mod, routerVar: string): Reg[] {
+  protected registrations(m: Mod, routerVar: string): Reg[] {
     const out: Reg[] = [];
     for (const n of walk(m.root)) {
       if (n.type !== "call_expression") continue;
@@ -266,7 +288,7 @@ class ExpressIndexer {
     return out.sort((a, b) => a.pos - b.pos);
   }
 
-  private mountRouter(m: Mod, routerVar: string, prefix: string, inherited: NonNullable<Endpoint["before"]>, stack: Set<string>) {
+  protected mountRouter(m: Mod, routerVar: string, prefix: string, inherited: NonNullable<Endpoint["before"]>, stack: Set<string>) {
     const key = `${m.file}#${routerVar}`;
     if (stack.has(key)) return;
     stack = new Set(stack).add(key);
@@ -310,7 +332,7 @@ class ExpressIndexer {
   }
 
   /** Is this `use()` argument a router (local, required, or inline require)? */
-  private asRouter(m: Mod, a: SyntaxNode): { mod: Mod; var: string } | "missing" | undefined {
+  protected asRouter(m: Mod, a: SyntaxNode): { mod: Mod; var: string } | "missing" | undefined {
     if (a.type === "identifier" && m.routers.has(a.text)) return { mod: m, var: a.text };
     const req = a.type === "identifier" ? m.requires.get(a.text) : requireSpec(a) ? { ...requireSpec(a)!, file: this.resolve(m.file, requireSpec(a)!.spec) } : undefined;
     if (!req?.file) return;
@@ -327,7 +349,7 @@ class ExpressIndexer {
   }
 
   /** Expand `[check(), check()]`, exported arrays like `exports.upload = [multer.single(), fn]`. */
-  private expandHandlerArg(m: Mod, a: SyntaxNode, name?: string): { m: Mod; node: SyntaxNode; name?: string }[] {
+  protected expandHandlerArg(m: Mod, a: SyntaxNode, name?: string): { m: Mod; node: SyntaxNode; name?: string }[] {
     if (a.type === "comment") return [];
     if (a.type === "array") return a.namedChildren.filter((x) => x.type !== "comment").flatMap((x, i, arr) => this.expandHandlerArg(m, x, i === arr.length - 1 ? name : undefined));
     const res = this.resolveValue(m, a);
@@ -339,11 +361,11 @@ class ExpressIndexer {
     return [{ m, node: a, name }];
   }
 
-  private asMiddleware(m: Mod, a: SyntaxNode, scope: string): NonNullable<Endpoint["before"]> {
+  protected asMiddleware(m: Mod, a: SyntaxNode, scope: string): NonNullable<Endpoint["before"]> {
     return this.middlewareEntry({ m, node: a }, scope || "/");
   }
 
-  private middlewareEntry(h: { m: Mod; node: SyntaxNode; name?: string }, pattern: string): NonNullable<Endpoint["before"]> {
+  protected middlewareEntry(h: { m: Mod; node: SyntaxNode; name?: string }, pattern: string): NonNullable<Endpoint["before"]> {
     const fn = this.handlerFn(h, undefined, true);
     if (fn) return [{ kind: "middleware", className: modName(fn.mod.file), method: fn.name, methodId: fn.id, pattern }];
     // external middleware: cors(), express.json(), check('email'), passport.authenticate('jwt'), upload.single('file')
@@ -355,7 +377,7 @@ class ExpressIndexer {
   }
 
   /** Resolve a handler/middleware expression to a function unit. */
-  private handlerFn(h: { m: Mod; node: SyntaxNode; name?: string }, inlineName?: string, quiet = false): Fn | undefined {
+  protected handlerFn(h: { m: Mod; node: SyntaxNode; name?: string }, inlineName?: string, quiet = false): Fn | undefined {
     const { m, node } = h;
     if (isFn(node)) {
       const name = h.name ?? (inlineName ? `(inline ${inlineName})` : `(inline middleware :${node.startPosition.row + 1})`);
@@ -367,50 +389,89 @@ class ExpressIndexer {
     return;
   }
 
-  /** identifier / member expression -> the value node it refers to (across modules). */
-  private resolveValue(m: Mod, node: SyntaxNode, depth = 0): { m: Mod; name: string; node: SyntaxNode } | undefined {
+  /** What `import { name } from file` gives you, following re-exports and barrels. */
+  protected exported(file: string | undefined, name: string | undefined, depth = 0): { m: Mod; node: SyntaxNode } | undefined {
+    const t = file ? this.mods.get(file) : undefined;
+    if (!t || depth > 6) return;
+    if (!name || name === "default") return t.defaultExport ? { m: t, node: t.defaultExport } : undefined;
+    const own = t.exports.get(name) ?? t.functions.get(name);
+    if (own) return { m: t, node: own };
+    const re = t.reexports.get(name);
+    if (re) return this.exported(re.file, re.member, depth + 1);
+    for (const st of t.stars) { const hit = this.exported(st, name, depth + 1); if (hit) return hit; }
+    return;
+  }
+
+  /** `thing.prop` where thing is an object literal, a class, or an instance of one. */
+  protected memberOf(m: Mod, owner: SyntaxNode, label: string, prop: string, depth: number): { m: Mod; name: string; node: SyntaxNode } | undefined {
     if (depth > 6) return;
-    if (node.type === "identifier") {
+    const o = unwrapTs(owner);
+    if (o.type === "object") {
+      for (const p of o.namedChildren) {
+        if (p.type === "shorthand_property_identifier" && p.text === prop) { const r = this.resolveValue(m, p, depth + 1); if (r) return r; }
+        const k = p.childForFieldName("key")?.text ?? p.childForFieldName("name")?.text;
+        if (k === prop) return { m, name: `${label}.${prop}`, node: p.type === "method_definition" ? p : unwrapTs(p.childForFieldName("value")!) };
+      }
+      return;
+    }
+    if (o.type === "new_expression") {
+      const cls = this.resolveValue(m, o.childForFieldName("constructor")!, depth + 1);
+      return cls && this.memberOf(cls.m, cls.node, cls.name, prop, depth + 1);
+    }
+    if (/^(abstract_)?class(_declaration)?$/.test(o.type)) {
+      const cname = o.childForFieldName("name")?.text ?? label;
+      for (const b of o.childForFieldName("body")?.namedChildren ?? []) {
+        if (b.childForFieldName("name")?.text !== prop) continue;
+        if (b.type === "method_definition") return { m, name: `${cname}.${prop}`, node: b };
+        const v = b.childForFieldName("value");
+        if (v) return { m, name: `${cname}.${prop}`, node: unwrapTs(v) };
+      }
+    }
+    return;
+  }
+
+  /** identifier / member expression -> the value node it refers to (across modules). */
+  protected resolveValue(m: Mod, node: SyntaxNode, depth = 0): { m: Mod; name: string; node: SyntaxNode } | undefined {
+    if (depth > 6) return;
+    if (node.type === "identifier" || node.type === "shorthand_property_identifier" || node.type === "type_identifier") {
       const fn = m.functions.get(node.text);
       if (fn) return { m, name: node.text, node: fn };
-      const local = m.locals.get(node.text);
-      if (local) return { m, name: node.text, node: local };
+      const local = m.locals.get(node.text) ?? m.classes.get(node.text);
+      if (local) return { m, name: node.text, node: unwrapTs(local) };
       const req = m.requires.get(node.text);
       if (req?.file && !req.file.startsWith("!missing:")) {
-        const t = this.mods.get(req.file);
-        if (!t) return;
-        const v = req.member ? (t.exports.get(req.member) ?? t.functions.get(req.member)) : t.defaultExport;
-        if (!v) return;
+        const hit = this.exported(req.file, req.member);
+        if (!hit) return;
+        const { m: t, node: v } = hit;
         if (v.type === "identifier" || v.type === "shorthand_property_identifier") return this.resolveValue(t, v, depth + 1) ?? { m: t, name: req.member ?? node.text, node: v };
-        return { m: t, name: req.member ?? node.text, node: v };
+        return { m: t, name: req.member ?? node.text, node: unwrapTs(v) };
       }
       return;
     }
     if (node.type === "member_expression") {
       const obj = node.childForFieldName("object")!;
       const prop = node.childForFieldName("property")!.text;
+      // this.other() inside a class or object literal
+      if (obj.type === "this") {
+        let p: SyntaxNode | null = node.parent;
+        while (p && !/^(class|class_declaration|abstract_class_declaration|object)$/.test(p.type)) p = p.parent;
+        return p ? this.memberOf(m, p, p.childForFieldName("name")?.text ?? modName(m.file), prop, depth + 1) : undefined;
+      }
       if (obj.type !== "identifier") return;
       const req = m.requires.get(obj.text);
-      if (req?.file && !req.file.startsWith("!missing:")) {
-        const t = this.mods.get(req.file);
-        const v = t && (req.member ? undefined : (t.exports.get(prop) ?? t.functions.get(prop)));
-        if (t && v) return v.type === "identifier" ? this.resolveValue(t, v, depth + 1) : { m: t, name: prop, node: v };
+      if (req?.file && !req.file.startsWith("!missing:") && !req.member) {
+        const hit = this.exported(req.file, prop);
+        if (hit) return hit.node.type === "identifier" ? this.resolveValue(hit.m, hit.node, depth + 1) : { m: hit.m, name: prop, node: unwrapTs(hit.node) };
       }
-      // local object literal of functions
-      const local = m.locals.get(obj.text);
-      if (local?.type === "object") {
-        for (const p of local.namedChildren) {
-          const k = p.childForFieldName("key")?.text ?? p.childForFieldName("name")?.text;
-          if (k === prop) return { m, name: `${obj.text}.${prop}`, node: p.type === "method_definition" ? p : p.childForFieldName("value")! };
-        }
-      }
+      const owner = this.resolveValue(m, obj, depth + 1);
+      if (owner) return this.memberOf(owner.m, owner.node, owner.name, prop, depth + 1);
     }
     return;
   }
 
   /* ---------------- units + call graph ---------------- */
 
-  private registerFn(m: Mod, name: string, node: SyntaxNode): Fn {
+  protected registerFn(m: Mod, name: string, node: SyntaxNode): Fn {
     const id = `method:${m.file}#${name}`;
     let fn = this.fns.get(id);
     if (fn) return fn;
@@ -425,7 +486,7 @@ class ExpressIndexer {
   }
 
   /** Walk a function body: calls into other project functions, model / SQL data access. */
-  private scanFn(fn: Fn): { table: string; op: "read" | "write"; via: string }[] {
+  protected scanFn(fn: Fn): { table: string; op: "read" | "write"; via: string }[] {
     if (this.scanned.has(fn.id)) return [];
     this.scanned.add(fn.id);
     const m = fn.mod;
@@ -466,8 +527,8 @@ class ExpressIndexer {
         // Model.find() / instance.save() / prisma.user.findMany()
         const model = this.modelByName(m, obj.text) ?? instanceOf.get(obj.text);
         if (model && (READ_OPS.has(prop) || WRITE_OPS.has(prop))) { note(model.table, WRITE_OPS.has(prop) ? "write" : "read", model.via); continue; }
-        if (obj.type === "member_expression" && /prisma$/i.test(obj.childForFieldName("object")!.text) && (READ_OPS.has(prop) || WRITE_OPS.has(prop))) {
-          note(obj.childForFieldName("property")!.text, WRITE_OPS.has(prop) ? "write" : "read", "prisma"); continue;
+        if (obj.type === "member_expression" && this.isPrisma(obj.childForFieldName("object")!, obj.childForFieldName("property")!.text) && (READ_OPS.has(prop) || WRITE_OPS.has(prop))) {
+          note(this.prismaTable(obj.childForFieldName("property")!.text), WRITE_OPS.has(prop) ? "write" : "read", "prisma"); continue;
         }
       }
       const target = this.resolveValue(m, f);
@@ -479,7 +540,10 @@ class ExpressIndexer {
     return [...data].map(([table, v]) => ({ table, ...v }));
   }
 
-  private modelByName(m: Mod, name: string): Model | undefined {
+  protected isPrisma(client: SyntaxNode, _model: string): boolean { return /prisma$/i.test(client.text); }
+  protected prismaTable(model: string): string { return model; }
+
+  protected modelByName(m: Mod, name: string): Model | undefined {
     const local = m.models.get(name);
     if (local) return local;
     const req = m.requires.get(name);
@@ -493,7 +557,7 @@ class ExpressIndexer {
     return;
   }
 
-  private addNode(n: GraphNode) { if (!this.nodes.has(n.id)) this.nodes.set(n.id, n); }
+  protected addNode(n: GraphNode) { if (!this.nodes.has(n.id)) this.nodes.set(n.id, n); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -524,16 +588,26 @@ function requireSpec(n: SyntaxNode | null | undefined): { spec: string; member?:
   return a?.type === "string" ? { spec: unq(a.text) } : undefined;
 }
 
-function isFn(n: SyntaxNode | null | undefined): boolean {
+export function isFn(n: SyntaxNode | null | undefined): boolean {
   return !!n && ["function_declaration", "function_expression", "function", "arrow_function", "method_definition", "generator_function_declaration"].includes(n.type);
 }
 function isAppCall(n: SyntaxNode): boolean { return n.type === "call_expression" && /^express$/.test(calleeText(n)); }
 function isRouterCall(n: SyntaxNode): boolean { return n.type === "call_expression" && /(^|\.)Router$/.test(calleeText(n)); }
-function calleeText(n: SyntaxNode): string { return n.childForFieldName("function")?.text.replace(/\s+/g, "") ?? ""; }
+export function calleeText(n: SyntaxNode): string { return n.childForFieldName("function")?.text.replace(/\s+/g, "") ?? ""; }
 function isPathArg(n: SyntaxNode): boolean { return n.type === "string" || n.type === "template_string"; }
 function verb(p: string): HttpMethod { return (p === "all" ? "ANY" : p.toUpperCase()) as HttpMethod; }
-function unq(t: string): string { return t.replace(/^["'`]|["'`]$/g, ""); }
-function modName(file: string): string { return path.posix.basename(file).replace(/\.(c|m)?[jt]s$/, ""); }
+export function unq(t: string): string { return t.replace(/^["'`]|["'`]$/g, ""); }
+/** (x as T), x satisfies T, x! -> x */
+export function unwrapTs(n: SyntaxNode): SyntaxNode {
+  while (["as_expression", "satisfies_expression", "non_null_expression", "parenthesized_expression"].includes(n.type) && n.namedChildren[0]) n = n.namedChildren[0];
+  return n;
+}
+export function modName(file: string): string {
+  // every Next.js handler lives in a file called "route", so its folder is its name
+  const next = /(?:^|\/)app\/(.+)\/route\.[jt]sx?$/.exec(file);
+  if (next) return next[1];
+  return path.posix.basename(file).replace(/\.(c|m)?[jt]sx?$/, "");
+}
 
 function routeChainBase(obj: SyntaxNode, routerVar: string): string | undefined {
   // obj is router.route('/x') or router.route('/x').get(h) (chained)
@@ -554,7 +628,7 @@ function findCall(root: SyntaxNode, pred: (c: SyntaxNode) => boolean): SyntaxNod
   for (const n of walk(root)) if (n.type === "call_expression" && pred(n)) return n;
   return;
 }
-function walkFind(root: SyntaxNode, pred: (n: SyntaxNode) => boolean): SyntaxNode | undefined {
+export function walkFind(root: SyntaxNode, pred: (n: SyntaxNode) => boolean): SyntaxNode | undefined {
   for (const n of walk(root)) if (pred(n)) return n;
   return;
 }

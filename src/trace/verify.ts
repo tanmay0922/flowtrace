@@ -3,9 +3,9 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { checkoutBaseline, type Baseline } from "../graph/baseline.js";
 import { saveFrontend, saveGraph } from "../graph/store.js";
-import { detectProject } from "../indexers/detect.js";
+import { BACKENDS, detectProject } from "../indexers/detect.js";
 import { indexFrontend } from "../indexers/frontend.js";
-import { indexBackend } from "../indexers/project.js";
+import { indexBackend, indexFrontendOnly } from "../indexers/project.js";
 import { hasSyntaxError } from "../parse/treesitter.js";
 import { diffContract, type ContractDiff, type Finding, type Side } from "./diff.js";
 
@@ -31,12 +31,16 @@ export async function verifyChange(o: VerifyOptions): Promise<VerifyResult> {
   try {
     const fe = frontend ? await take(frontend, o.base) : undefined;
     const be = same ? fe : backend ? await take(backend, o.backendBase ?? o.base) : undefined;
-    const base = await indexSides(fe?.dir, be?.dir);
+    const [had, has] = backend ? [await hasBackend(be!.dir), await hasBackend(backend)] : [true, true];
+    if (!had && !has) throw new Error(`No supported backend (${BACKENDS}) found in ${backend}. If it lives in another folder, pass that path as the backend.`);
+    const base = await indexSides(fe?.dir, had ? be?.dir : undefined);
+    // the change adds the backend: whatever didn't resolve before isn't this change's fault
+    if (!had) base.backend = { version: 1, root: be!.dir, indexedAt: "", endpoints: [], nodes: [], edges: [], warnings: [] };
     let head: Side;
     const unsure: Finding[] = [];
-    if (backend && base.backend && !(await hasBackend(backend))) {
+    if (backend && base.backend && !has) {
       // the change removed the app itself (server.js, manage.py…): every call is now unanswered
-      const gone = { ...base.backend, root: backend, endpoints: [], unreachable: [], warnings: ["the backend's entry point not found in source: no Spring Boot, Express or Django app is left in this folder"] };
+      const gone = { ...base.backend, root: backend, endpoints: [], unreachable: [], warnings: [`the backend's entry point not found in source: no ${BACKENDS} left in this folder`] };
       head = { backend: gone, frontend: (await indexSides(frontend, undefined)).frontend };
     } else head = await indexSides(frontend, backend);
     for (const [root, b] of same ? [[frontend, fe]] as const : [[frontend, fe], [backend, be]] as const) if (root && b) unsure.push(...await unreadable(root, b));
@@ -54,12 +58,8 @@ export async function verifyChange(o: VerifyOptions): Promise<VerifyResult> {
 async function indexSides(frontend?: string, backend?: string): Promise<Side> {
   const be = backend ? await indexBackend(backend) : undefined;
   if (!frontend) return { backend: be };
-  // keep server files out of the frontend index when one folder holds both
-  let exclude = frontend === backend ? be?.files ?? [] : [];
-  if (frontend !== backend) {
-    try { const d = await detectProject(frontend); if (d.backend) exclude = (await indexBackend(frontend, d.backend)).files ?? []; } catch { /* frontend only */ }
-  }
-  return { backend: be, frontend: await indexFrontend(frontend, { exclude }) };
+  if (frontend !== backend) return { backend: be, frontend: await indexFrontendOnly(frontend) };
+  return { backend: be, frontend: await indexFrontend(frontend, { exclude: be?.files ?? [] }) };
 }
 
 async function hasBackend(root: string): Promise<boolean> {

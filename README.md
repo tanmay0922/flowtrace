@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/tanmay0922/flowtrace/actions/workflows/ci.yml/badge.svg)](https://github.com/tanmay0922/flowtrace/actions/workflows/ci.yml)
 ![license](https://img.shields.io/badge/license-MIT-blue)
-![backends](https://img.shields.io/badge/backends-Spring%20Boot%20%C2%B7%20Express%20%C2%B7%20Django-informational)
+![backends](https://img.shields.io/badge/backends-Spring%20Boot%20%C2%B7%20Express%20%C2%B7%20Django%20%C2%B7%20Next.js-informational)
 ![frontends](https://img.shields.io/badge/frontends-React%20%C2%B7%20Angular%20%C2%B7%20Next.js-informational)
 
 ![flowtrace finding three broken API calls in a Next.js + Django app, then passing after the fix](docs/demo.gif)
@@ -104,7 +104,7 @@ Drag to pan, scroll to zoom, and "Copy Mermaid" pastes any diagram into your doc
 - Component → service / hook / api-module call graph, `tsconfig` path aliases (`@/…`)
 - React components detected by JSX, so Next.js pages in plain `.js` files count
 
-**Backends:** Spring Boot, Express / Node, Django / DRF — auto-detected. A repo with both a frontend and a backend
+**Backends:** Spring Boot, Express / Node, Django / DRF, Next.js API routes — auto-detected. A repo with both a frontend and a backend
 (e.g. React + Express) is indexed as both.
 
 **Express / Node**
@@ -125,6 +125,14 @@ Drag to pan, scroll to zoom, and "Copy Mermaid" pastes any diagram into your doc
 **Drift explanations:** when a frontend call hits nothing, flowtrace says why — wrong HTTP method, a matching route
 that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listings"`).
 
+**Next.js (as a backend)**
+- `app/**/route.ts` handlers and `pages/api`, with `[id]`, `[...slug]`, `[[...slug]]`, `(groups)`, `basePath` and `rewrites`
+- `export const POST = withAuth(…)`, `createRoute({ handler })`, `export { handler as GET }`, `export { GET } from …`
+- `middleware.ts` / `proxy.ts` with its `matcher`, tsconfig aliases, monorepo packages, service classes and barrel files
+- Prisma tables and columns from `schema.prisma` (`@@map` included), whatever the client variable is called
+- Not yet: server actions, tRPC, Drizzle, and `fetch` hidden inside your own `api.get()` wrapper. `check` tells you how
+  many calls it could read, so you can see when that matters.
+
 **Spring Boot**
 - `@GetMapping` / `@PostMapping` / `@RequestMapping` (incl. `method=`), class prefixes, `${placeholders}`
 - API-first projects where controllers implement **OpenAPI-generated** interfaces (`operationId` → method)
@@ -142,7 +150,7 @@ that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listi
 
 | Command | What it does |
 |---|---|
-| `check <project> [backend]` | Fails (exit 1) on frontend calls with no backend route and on broken backend wiring. `--json`, `--warn-only` |
+| `check <project> [backend]` | Fails (exit 1) on frontend calls with no backend route, on broken backend wiring, and when there was nothing it could check. Third-party and run-time-only URLs are counted as "not checked". `--json`, `--warn-only` |
 | `diff <project> [backend] [--base ref]` | What did my change break? Compares with a git revision (default `HEAD`) and fails only on **new** problems. `--json`, `--warn-only` |
 | `calls <frontend> [backend]` | Every frontend call → endpoint → handler, with a reason for each miss; endpoints no frontend calls. `--unmatched` |
 | `flow <frontend> [backend] <start>` | Round trip from a component, hook, function, file or `file:line`. `--mermaid`, `--no-backend` |
@@ -215,7 +223,7 @@ Other tools: `trace_flow` (how does this screen get its data?), `list_api_calls`
 ```bash
 git clone https://github.com/tanmay0922/flowtrace && cd flowtrace
 npm install                  # also builds dist/
-npm test                     # Spring, Express, Django, React fixtures, diagrams, change verification, MCP round trip
+npm test                     # Spring, Express, Django, Next.js, React fixtures, diagrams, change verification, MCP round trip
 npm run dev -- flow test/fixtures/shop-web test/fixtures/shop OrdersList
 ```
 

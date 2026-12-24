@@ -1,8 +1,8 @@
 {
   "name": "flowtrace-mcp",
   "mcpName": "io.github.tanmay0922/flowtrace",
-  "version": "0.7.0",
-  "description": "MCP server and CLI that tells coding agents which screens an API change broke. Traces component → API call → endpoint → service → table for Spring Boot, Express and Django.",
+  "version": "0.8.0",
+  "description": "MCP server and CLI that tells coding agents which screens an API change broke. Traces component → API call → endpoint → service → table for Spring Boot, Express, Django and Next.js.",
   "scripts": {
     "build": "tsc",
     "prepare": "tsc",

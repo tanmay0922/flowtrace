@@ -110,6 +110,10 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
   private index file (`graph/baseline.ts`; the user's index and working tree are never touched, git-ignored `.env` files are
   carried over so base URLs resolve the same). `trace/diff.ts` compares by meaning, pairs moved routes by handler, and sorts
   findings into breaks / unsure / pre-existing. npm package renamed to `flowtrace-mcp`, `server.json` for the MCP Registry.
+- **v0.8 (done):** Next.js as a backend (`indexers/next.ts` on top of the Express module graph; paths in `next-routes.ts`).
+  Same-origin apps need exact path matches, literal segments beat `{id}`, and calls whose host or path is only known at
+  run time are "not checked" instead of broken. `check` fails when it had nothing to check. Tried on taxonomy, umami,
+  ai-chatbot, dub and formbricks.
 - **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services; field lineage.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).

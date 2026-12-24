@@ -14,7 +14,7 @@ import { readFileSync } from "node:fs";
 import { setWasmDir } from "../../src/parse/treesitter.js";
 import { indexProject, indexBackend } from "../../src/indexers/project.js";
 import { indexFrontend, type FrontendIndex } from "../../src/indexers/frontend.js";
-import { linkCalls, findUnits, type CallLink } from "../../src/trace/flow.js";
+import { isDrift, linkCalls, findUnits, type CallLink } from "../../src/trace/flow.js";
 import { buildDiagramModel, type DiagramModel } from "../../src/render/mermaid.js";
 import { renderDiagramHtml, renderDiagramMarkdown } from "../../src/render/html.js";
 import type { FlowGraph, Endpoint } from "../../src/graph/types.js";
@@ -175,7 +175,7 @@ export class Flowtrace implements vscode.Disposable {
     const byFile = new Map<string, vscode.Diagnostic[]>();
     const add = (file: string, d: vscode.Diagnostic) => { if (!byFile.has(file)) byFile.set(file, []); byFile.get(file)!.push(d); };
 
-    for (const l of ix.links.filter((x) => x.status !== "matched")) {
+    for (const l of ix.links.filter(isDrift)) {
       const file = path.resolve(ix.fe!.root, l.call.loc.file);
       const line = Math.max(0, l.call.loc.line - 1);
       const d = new vscode.Diagnostic(new vscode.Range(line, 0, line, Number.MAX_SAFE_INTEGER),
@@ -249,7 +249,7 @@ export class Flowtrace implements vscode.Disposable {
 
   async showPanel(focus?: { kind: "screens" | "endpoints"; name: string }) {
     if (!this.index) await this.refresh();
-    if (!this.index) { void vscode.window.showWarningMessage("flowtrace: open a folder with a Spring Boot, Express or Django backend and/or a frontend."); return; }
+    if (!this.index) { void vscode.window.showWarningMessage("flowtrace: open a folder with a Spring Boot, Express, Django or Next.js backend and/or a frontend."); return; }
     if (!this.panel) {
       this.panel = vscode.window.createWebviewPanel("flowtrace.diagram", "flowtrace", { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false }, {
         enableScripts: true, retainContextWhenHidden: true,
