@@ -143,6 +143,7 @@ that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listi
 | Command | What it does |
 |---|---|
 | `check <project> [backend]` | Fails (exit 1) on frontend calls with no backend route and on broken backend wiring. `--json`, `--warn-only` |
+| `diff <project> [backend] [--base ref]` | What did my change break? Compares with a git revision (default `HEAD`) and fails only on **new** problems. `--json`, `--warn-only` |
 | `calls <frontend> [backend]` | Every frontend call → endpoint → handler, with a reason for each miss; endpoints no frontend calls. `--unmatched` |
 | `flow <frontend> [backend] <start>` | Round trip from a component, hook, function, file or `file:line`. `--mermaid`, `--no-backend` |
 | `trace <backend> <url> [-m METHOD]` | One endpoint: middleware, call chain, tables read and written, request/response fields. `--mermaid` |
@@ -166,26 +167,55 @@ jobs:
       - run: npx -y github:tanmay0922/flowtrace check .
 ```
 
+To fail only on problems the PR itself introduces, check out the full history (`with: { fetch-depth: 0 }`) and run
+`npx -y github:tanmay0922/flowtrace diff . --base origin/main` instead.
+
 The PR fails when someone renames a route the UI still calls, forgets to mount a router, or calls `DELETE` on a
 `GET`/`PUT`-only endpoint.
 
 ## Use it from your AI agent (MCP)
 
 ```bash
-claude mcp add flowtrace -- npx -y -p github:tanmay0922/flowtrace flowtrace-mcp
+claude mcp add flowtrace -- npx -y github:tanmay0922/flowtrace
 ```
 
-Then ask: *"Using flowtrace on ~/code/my-app, explain how the order page loads and saves data."* The agent gets the
-real graph instead of guessing from file names.
+For Cursor and other MCP clients:
 
-Tools: `trace_flow`, `list_api_calls`, `render_diagram`, `trace_endpoint`, `list_endpoints`, `find_endpoint`, `index_backend`, `index_frontend`.
+```json
+{ "mcpServers": { "flowtrace": { "command": "npx", "args": ["-y", "github:tanmay0922/flowtrace"] } } }
+```
+
+**`verify_change`** is the one to know. After an agent edits an API or a frontend call, it compares the code on disk with
+git and gets back exactly what it broke:
+
+```
+✗ 2 connections broken compared with HEAD (d34ec44).
+
+Broken by this change (2):
+  ✗ GET http://127.0.0.1:8000/api/jobs/{id}/  pages/jobs/[id].js:14
+      GET /api/jobs/{pk} was changed to GET /api/listings/{pk}, but this call still uses the old one
+      screens: JobDetails
+```
+
+Problems that were there before the change are listed separately, so the agent fixes its own mistakes first. Agents don't
+always reach for tools by themselves, so add this to your `CLAUDE.md` or Cursor rules:
+
+```
+After changing an API route or a frontend HTTP call, run flowtrace verify_change
+and fix anything it reports before you finish.
+```
+
+It checks routes and HTTP methods. It does not check request or response field names yet.
+
+Other tools: `trace_flow` (how does this screen get its data?), `list_api_calls`, `trace_endpoint`, `list_endpoints`,
+`find_endpoint`, `render_diagram`, `index_backend`, `index_frontend`.
 
 ## Develop
 
 ```bash
 git clone https://github.com/tanmay0922/flowtrace && cd flowtrace
 npm install                  # also builds dist/
-npm test                     # 27 tests: Spring, Express, Django, React fixtures, diagrams, MCP round trip
+npm test                     # Spring, Express, Django, React fixtures, diagrams, change verification, MCP round trip
 npm run dev -- flow test/fixtures/shop-web test/fixtures/shop OrdersList
 ```
 

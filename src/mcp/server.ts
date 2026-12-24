@@ -6,7 +6,9 @@
  * the backend serves a request, so it explains flows from the real graph
  * instead of guessing.
  *
- *   claude mcp add flowtrace -- npx tsx /path/to/flowtrace/src/mcp/server.ts
+ *   claude mcp add flowtrace -- npx -y flowtrace-mcp
+ *
+ * With arguments it behaves as the CLI, so `npx flowtrace-mcp check .` works too.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -24,7 +26,11 @@ import { indexFrontend, type FrontendIndex } from "../indexers/frontend.js";
 import { loadFrontend, saveFrontend } from "../graph/store.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "../trace/flow.js";
 
-const server = new McpServer({ name: "flowtrace", version: "0.6.0" });
+import { renderDiff } from "../trace/diff.js";
+import { verifyChange } from "../trace/verify.js";
+import { VERSION } from "../version.js";
+
+const server = new McpServer({ name: "flowtrace", version: VERSION });
 
 const cache = new Map<string, FlowGraph>();
 async function graphFor(backend: string): Promise<FlowGraph> {
@@ -198,4 +204,29 @@ server.registerTool(
   },
 );
 
-await server.connect(new StdioServerTransport());
+server.registerTool(
+  "verify_change",
+  {
+    description: "Run this after editing API routes or frontend HTTP calls, before saying the work is done. Compares the code on disk with a git revision and reports which frontend ↔ backend connections the change broke, with file:line and the affected screens. Always re-reads the files, so no re-index is needed. Problems that existed before are listed separately. Checks routes and methods, not request/response field names.",
+    inputSchema: {
+      frontend: z.string().optional().describe("Absolute path to the frontend project root"),
+      backend: z.string().optional().describe("Absolute path to the backend project root (same path as frontend for a repo with both)"),
+      base: z.string().optional().describe("Git revision to compare with. Default HEAD, meaning uncommitted changes. If you already committed, pass the branch or commit you started from, e.g. main"),
+      backend_base: z.string().optional().describe("Revision for the backend, only when it is a separate git repo"),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  async ({ frontend, backend, base, backend_base }) => {
+    const r = await verifyChange({ frontend, backend, base, backendBase: backend_base });
+    if (backend && r.head.backend) cache.set(backend, r.head.backend);
+    if (frontend && r.head.frontend) feCache.set(frontend, r.head.frontend);
+    const notes: string[] = [];
+    if (!r.changed) notes.push(`Nothing differs from ${r.against}, so this checked no change. If you already committed, pass base (e.g. "main").`);
+    if (!frontend || !backend) notes.push(`Only the ${frontend ? "frontend" : "backend"} was given, so calls were not matched to routes. Pass both paths for a full check.`);
+    if (!r.diff.ok) notes.push("Fix the broken connections, then run verify_change again.");
+    return text([renderDiff(r.diff, r.against), ...notes].join("\n\n"));
+  },
+);
+
+if (process.argv.length > 2) await import("../cli.js");
+else await server.connect(new StdioServerTransport());

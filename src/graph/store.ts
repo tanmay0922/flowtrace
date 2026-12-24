@@ -6,9 +6,15 @@ import type { FrontendIndex } from "../indexers/frontend.js";
 /** v1 keeps the graph as JSON in <root>/.flowtrace/graph.json. Swap for SQLite when repos get big. */
 export const graphPath = (root: string) => path.join(path.resolve(root), ".flowtrace", "graph.json");
 
+/** The index is a local cache: keep it out of the user's commits without touching their .gitignore. */
+async function prepareDir(dir: string): Promise<void> {
+  await mkdir(dir, { recursive: true });
+  await writeFile(path.join(dir, ".gitignore"), "*\n");
+}
+
 export async function saveGraph(g: FlowGraph): Promise<string> {
   const p = graphPath(g.root);
-  await mkdir(path.dirname(p), { recursive: true });
+  await prepareDir(path.dirname(p));
   await writeFile(p, JSON.stringify(g, null, 2));
   return p;
 }
@@ -27,7 +33,7 @@ export const frontendPath = (root: string) => path.join(path.resolve(root), ".fl
 
 export async function saveFrontend(ix: FrontendIndex): Promise<string> {
   const p = frontendPath(ix.root);
-  await mkdir(path.dirname(p), { recursive: true });
+  await prepareDir(path.dirname(p));
   await writeFile(p, JSON.stringify(ix, null, 2));
   return p;
 }

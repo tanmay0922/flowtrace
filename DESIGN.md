@@ -106,6 +106,10 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
   drift + wiring diagnostics, Explorer tree, status bar, re-index on save, `frontendPath` / `backendPath` settings.
   Tested against a mocked `vscode` API on the real bundle and the unpacked `.vsix`, and the webview in headless Chrome.
   Published by `.github/workflows/publish-vscode.yml` (Marketplace Trusted Publishing + Open VSX).
+- **v0.7 (done):** `verify_change` MCP tool and `flowtrace diff`. The old version is read from git into a temp dir through a
+  private index file (`graph/baseline.ts`; the user's index and working tree are never touched, git-ignored `.env` files are
+  carried over so base URLs resolve the same). `trace/diff.ts` compares by meaning, pairs moved routes by handler, and sorts
+  findings into breaks / unsure / pre-existing. npm package renamed to `flowtrace-mcp`, `server.json` for the MCP Registry.
 - **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services; field lineage.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).

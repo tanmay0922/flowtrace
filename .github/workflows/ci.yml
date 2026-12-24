@@ -28,6 +28,13 @@ jobs:
             echo "expected flowtrace check to fail on express-api (DELETE call + unmounted router)"; exit 1
           fi
 
+      - name: packed npm package runs as CLI and MCP server
+        run: |
+          npm pack --pack-destination "$RUNNER_TEMP" && cd "$(mktemp -d)" && npm init -y > /dev/null
+          npm i "$RUNNER_TEMP"/flowtrace-mcp-*.tgz && npx --no-install flowtrace --version
+          printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"1"}}}' '{"jsonrpc":"2.0","method":"notifications/initialized"}' '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' > in.txt
+          (cat in.txt; sleep 5) | npx --no-install flowtrace-mcp | grep -q verify_change
+
   vscode-extension:
     runs-on: ubuntu-latest
     steps:

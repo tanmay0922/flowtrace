@@ -10,10 +10,13 @@ import { indexProject } from "./indexers/project.js";
 import { loadFrontend } from "./graph/store.js";
 import type { FlowGraph } from "./graph/types.js";
 import type { FrontendIndex } from "./indexers/frontend.js";
+import { VERSION } from "./version.js";
+import { renderDiff, wiringProblems } from "./trace/diff.js";
+import { verifyChange } from "./trace/verify.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "./trace/flow.js";
 
 const program = new Command();
-program.name("flowtrace").description("Trace how a frontend talks to the backend.").version("0.6.0");
+program.name("flowtrace").description("Trace how a frontend talks to the backend.").version(VERSION);
 
 program
   .command("index")
@@ -153,7 +156,7 @@ program
     const res = backend ? { frontend: await frontendOf(project), backend: await backendOf(backend) } : await indexProject(project);
     const be = res.backend;
     const fe = res.frontend;
-    const wiring = (be?.warnings ?? []).filter((w) => /never mounted|never include|doesn't exist|not found in source|handler not resolved|duplicate route/.test(w));
+    const wiring = wiringProblems(be);
     const links = fe && be ? linkCalls(fe, be) : [];
     const drift = links.filter((l) => l.status !== "matched");
     const ok = !wiring.length && !drift.length;
@@ -170,6 +173,25 @@ program
       console.log(ok ? "  ✓ no problems" : `  ${wiring.length + drift.length} problem(s)`);
     }
     if (!ok && !opts.warnOnly) process.exitCode = 1;
+  });
+
+program
+  .command("diff")
+  .argument("<project>", "frontend path, or a repo with both sides")
+  .argument("[backend]", "backend path, if it's a different folder or repo")
+  .option("-b, --base <ref>", "git revision to compare with, e.g. main or origin/main", "HEAD")
+  .option("--backend-base <ref>", "revision for the backend, when it is a separate repo")
+  .option("--json", "machine-readable output")
+  .option("--warn-only", "report problems but always exit 0")
+  .description("What did my change break? Compares the code now with a git revision; exit 1 only on NEW problems")
+  .action(async (project: string, backend: string | undefined, opts: { base: string; backendBase?: string; json?: boolean; warnOnly?: boolean }) => {
+    const r = await verifyChange({ frontend: project, backend: backend ?? project, base: opts.base, backendBase: opts.backendBase });
+    if (opts.json) console.log(JSON.stringify({ against: r.against, changed: r.changed, ...r.diff }, null, 2));
+    else {
+      console.log(renderDiff(r.diff, r.against));
+      if (!r.changed) console.log(`\nNothing has changed since ${r.against}. Use --base to compare with an older revision.`);
+    }
+    if (!r.diff.ok && !opts.warnOnly) process.exitCode = 1;
   });
 
 program
