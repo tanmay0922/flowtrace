@@ -122,3 +122,45 @@ test("django: never-included urls.py is reported, and explains a frontend miss",
   const renamed = { method: "GET", url: "http://localhost:8000/api/product/{id}/", unresolved: [] } as unknown as ApiCall;
   assert.match(explainMiss(renamed, g)!, /closest is GET \/api\/products\/\{pk\}/);
 });
+
+test("django: get_queryset() counts as the view's table, in inherited actions and through get_object()", async (t) => {
+  const { mkdtempSync, mkdirSync, writeFileSync, rmSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join((await import("node:os")).tmpdir(), "ft-dj-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const put = (f: string, s: string) => { mkdirSync(path.dirname(path.join(dir, f)), { recursive: true }); writeFileSync(path.join(dir, f), s); };
+  put("manage.py", "import os\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', 'proj.settings')\n");
+  put("proj/__init__.py", ""); put("proj/settings.py", "ROOT_URLCONF = 'proj.urls'\nINSTALLED_APPS = ['jobs']\n");
+  put("proj/urls.py", "from django.urls import path, include\nurlpatterns = [path('api/', include('jobs.urls'))]\n");
+  put("jobs/__init__.py", "");
+  put("jobs/models.py", "from django.db import models\nclass Job(models.Model):\n    title = models.CharField()\nclass Team(models.Model):\n    name = models.CharField()\nclass Application(models.Model):\n    job = models.ForeignKey(Job, on_delete=models.CASCADE)\n");
+  put("jobs/serializers.py", "from rest_framework import serializers\nfrom .models import Application\nclass AppSerializer(serializers.ModelSerializer):\n    class Meta:\n        model = Application\n        fields = ['id']\n");
+  put("jobs/urls.py", "from rest_framework.routers import DefaultRouter\nfrom .views import ApplicationViewSet\nrouter = DefaultRouter()\nrouter.register(r'applications', ApplicationViewSet, basename='application')\nurlpatterns = router.urls\n");
+  put("jobs/views.py", `from rest_framework import viewsets
+from rest_framework.decorators import action
+from .models import Application, Team
+from .serializers import AppSerializer
+
+class ApplicationViewSet(viewsets.ModelViewSet):
+    serializer_class = AppSerializer
+
+    def get_queryset(self):
+        teams = Team.objects.filter(members=self.request.user)
+        return Application.objects.filter(team__in=teams)
+
+    @action(detail=True, methods=['get'])
+    def summary(self, request, pk=None):
+        return Response(self.get_object().id)
+
+    @action(detail=False, methods=['get'])
+    def ping(self, request):
+        return Response('ok')
+`);
+  const g = await indexDjangoBackend(dir);
+  const ops = (id: string) => traceEndpoint(g, id).entities.map((e) => `${e.table}:${e.ops}`).sort();
+  assert.deepEqual(ops("GET /api/applications"), ["jobs_application:read", "jobs_team:read"]);
+  assert.deepEqual(ops("GET /api/applications/{pk}"), ["jobs_application:read", "jobs_team:read"]);
+  assert.deepEqual(ops("DELETE /api/applications/{pk}"), ["jobs_application:write", "jobs_team:read"]);
+  assert.deepEqual(ops("POST /api/applications"), ["jobs_application:write"]);
+  assert.deepEqual(ops("GET /api/applications/{pk}/summary"), ["jobs_application:read", "jobs_team:read"]);
+  assert.deepEqual(ops("GET /api/applications/ping"), []);
+});

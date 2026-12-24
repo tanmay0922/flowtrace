@@ -443,6 +443,12 @@ class DjangoIndexer {
       const qs = this.classAttr(clsNode, "queryset");
       const qModel = qs?.text.match(/^(\w+)\.objects/)?.[1];
       if (qModel && this.models.has(qModel)) note(this.models.get(qModel)!.table, isWrite && !fnNode ? "write" : "read", "django");
+      else if (fnNode ? /\bself\.(get_queryset|get_object|filter_queryset)\(/.test(fnNode.text) : action !== "create") {
+        // def get_queryset(self): return Application.objects.filter(applicant=self.request.user)
+        const [main, ...others] = this.getQuerysetModels(clsNode);
+        if (main) note(main.table, isWrite && !fnNode && method !== "post" ? "write" : "read", "django");
+        for (const o of others) note(o.table, "read", "django");
+      }
       serializer = this.classAttr(clsNode, "serializer_class")?.text;
     }
     // explicit ORM calls inside the method body
@@ -457,7 +463,8 @@ class DjangoIndexer {
         }
         if (/\.(save|delete)$/.test(f) && !om) {
           const qModel = clsNode ? this.classAttr(clsNode, "queryset")?.text.match(/^(\w+)\.objects/)?.[1] : undefined;
-          if (qModel && this.models.has(qModel)) note(this.models.get(qModel)!.table, "write", "django");
+          const own = qModel ? this.models.get(qModel) : clsNode && !/serializer\.save$/.test(f) && /\bself\.get_object\(/.test(fnNode.text) ? this.getQuerysetModels(clsNode)[0] : undefined;
+          if (own) note(own.table, "write", "django");
           else if (/serializer\.save$/.test(f) && serializer) this.serializerModel(m, serializer) && note(this.serializerModel(m, serializer)!.table, "write", "django");
         }
         if (/serializer\.save$/.test(f) && serializer && this.serializerModel(m, serializer)) note(this.serializerModel(m, serializer)!.table, "write", "django");
@@ -474,6 +481,15 @@ class DjangoIndexer {
       this.addNode({ id: `dto:${serializer}`, kind: "dto", name: serializer, data: { fields: sm ? this.serializerFields(m, serializer, sm) : {}, model: sm?.name } });
     }
     return { className: owner, method, id, loc, serializer };
+  }
+
+  /** Models used in get_queryset(); the one it returns comes first. */
+  private getQuerysetModels(clsNode: SyntaxNode): DjModel[] {
+    const fn = this.findMethod(clsNode, "get_queryset");
+    if (!fn) return [];
+    const names = (n: SyntaxNode) => [...walk(n)].filter((x) => x.type === "attribute" && x.childForFieldName("attribute")?.text === "objects").map((x) => x.childForFieldName("object")!.text.split(".").pop()!);
+    const returned = [...walk(fn)].filter((n) => n.type === "return_statement").flatMap((r) => names(r).slice(0, 1));
+    return [...new Set([...returned, ...names(fn)])].map((n) => this.models.get(n)).filter((x): x is DjModel => !!x);
   }
 
   private serializerModel(m: PyMod, serializer: string): DjModel | undefined {
@@ -519,9 +535,11 @@ class DjangoIndexer {
     for (const [rel, methods, view] of LIBRARY_URLS[dotted]) {
       const p = toTemplate(joinUrl(prefix, rel));
       const lib = dotted.split(".")[0];
-      const id = `method:${lib}#${view}`;
-      this.addNode({ id, kind: "method", name: `${lib}.${view}`, data: { className: lib, role: "library", sql: table ? [{ table, op: methods.includes("GET") && methods.length === 1 ? "read" : "write", via: "library" }] : undefined } });
       for (const method of methods) {
+        // one view, but GET only reads while PUT / POST write: a node for each side
+        const op = method === "GET" ? "read" : "write";
+        const id = `method:${lib}#${view}${op === "read" ? ":read" : ""}`;
+        this.addNode({ id, kind: "method", name: `${lib}.${view}`, data: { className: lib, role: "library", sql: table ? [{ table, op, via: "library" }] : undefined } });
         const e: Endpoint = { id: `${method} ${p}`, method, path: p, rawPath: rel, appPath: p, params: [], source: "library", confidence: 0.8,
           handler: { className: lib, method: view, loc: { file: `(${dotted})`, line: 0 } } };
         this.endpoints.push(e);
