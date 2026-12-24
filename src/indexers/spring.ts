@@ -16,6 +16,7 @@ import { readSpringConfig, resolvePlaceholders, type SpringConfig } from "./conf
 import { readSpecs, type Spec, type SpecOperation } from "./openapi.js";
 import { listFiles, isTestPath } from "./files.js";
 import { sqlTables, looksLikeSql, type SqlUse } from "./sql.js";
+import { withTrees } from "../parse/treesitter.js";
 import type { Endpoint, FlowGraph, GraphEdge, GraphNode, HttpMethod, Param } from "../graph/types.js";
 
 const MAPPING: Record<string, HttpMethod | null> = {
@@ -26,7 +27,9 @@ const STEREOTYPES = new Set(["Service", "Component", "Repository", "RestControll
 const SPRING_DATA = new Set(["Repository", "CrudRepository", "ListCrudRepository", "PagingAndSortingRepository",
   "JpaRepository", "JpaSpecificationExecutor", "MongoRepository", "ReactiveCrudRepository", "R2dbcRepository"]);
 
-export async function indexSpringBackend(rootDir: string): Promise<FlowGraph> {
+export const indexSpringBackend = (rootDir: string): Promise<FlowGraph> => withTrees(() => indexSpringBackendFiles(rootDir));
+
+async function indexSpringBackendFiles(rootDir: string): Promise<FlowGraph> {
   const root = path.resolve(rootDir);
   const files = await listFiles(root);
   const warnings: string[] = [];

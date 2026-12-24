@@ -15,7 +15,7 @@ import { linkCalls, type CallLink } from "./flow.js";
 export interface Side { frontend?: FrontendIndex; backend?: FlowGraph }
 
 export interface Finding {
-  kind: "call" | "wiring";
+  kind: "call" | "wiring" | "parse";
   /** "DELETE /api/books/{id}" or the wiring warning. */
   title: string;
   detail: string;
@@ -30,11 +30,24 @@ export interface ContractDiff {
   unsure: Finding[];
   preExisting: Finding[];
   fixed: string[];
+  /** Set when there was nothing to check, so "ok" says nothing about the code. */
+  empty?: string;
   endpoints: { added: string[]; removed: string[]; renamed: { from: string; to: string }[] };
   checked: { frontendCalls: number; endpoints: number };
 }
 
 const WIRING = /never mounted|never include|doesn't exist|not found in source|handler not resolved|duplicate route/;
+const unreadable = (s: Side) => [...(s.backend?.warnings ?? []), ...(s.frontend?.warnings ?? [])].filter((w) => w.startsWith("parse failed"));
+/**
+ * "No problems" means nothing if nothing was compared: an unsupported framework or HTTP wrapper
+ * looks exactly like a clean project. Returns why, or undefined when there was something to check.
+ */
+export function nothingToCompare(s: Side, calls: number): string | undefined {
+  if (s.backend && !s.backend.endpoints.length) return `no ${s.backend.framework} routes were found in the backend`;
+  if (s.frontend && s.backend && !calls) return "no HTTP calls were found in the frontend (flowtrace reads fetch, axios and Angular HttpClient)";
+  return;
+}
+
 /** Backend warnings that mean "this route or module is broken", as opposed to "couldn't parse". */
 export const wiringProblems = (be?: FlowGraph): string[] => (be?.warnings ?? []).filter((w) => WIRING.test(w));
 
@@ -44,6 +57,8 @@ const handlerKey = (e: Endpoint) => (e.handler ? `${e.handler.className}.${e.han
 const urlKey = (c: ApiCall) => `${c.method} ${/^https?:\/\/[^/]+/i.exec(c.url)?.[0].toLowerCase() ?? ""}/${normalizeUrl(c.url).join("/")}`;
 const callKey = (c: ApiCall) => `${c.loc.file} ${urlKey(c)}`;
 const wiringKey = (w: string) => w.replace(/:\d+/g, "");
+const withoutFolders = (w: string) => wiringKey(w).replace(/[\w.@-]+\//g, "");
+const wiring = (w: string): Finding => ({ kind: "wiring", title: w.split(/ — |: /)[0], detail: w });
 const at = (c: ApiCall) => `${c.loc.file}:${c.loc.line}`;
 
 export function diffContract(base: Side, head: Side): ContractDiff {
@@ -95,14 +110,23 @@ export function diffContract(base: Side, head: Side): ContractDiff {
     return `it used to reach ${label(was)}${l.note ? `; now ${l.note}` : ""}`;
   }
 
-  const wiredBefore = new Set(wiringProblems(base.backend).map(wiringKey));
-  const wiredNow = new Set(wiringProblems(head.backend).map(wiringKey));
-  for (const w of wiringProblems(head.backend)) (wiredBefore.has(wiringKey(w)) ? preExisting : breaks).push({ kind: "wiring", title: w.split(/ — |: /)[0], detail: w });
-  for (const w of wiringProblems(base.backend)) if (!wiredNow.has(wiringKey(w))) fixed.push(w);
+  // Same problem before and after? Compare the text, then (for files that moved) the text without folders.
+  const gone = new Map(wiringProblems(base.backend).map((w) => [wiringKey(w), w]));
+  const now = wiringProblems(head.backend);
+  const fresh = now.filter((w) => (gone.delete(wiringKey(w)) ? (preExisting.push(wiring(w)), false) : true));
+  for (const w of fresh) {
+    const moved = [...gone].find(([, old]) => withoutFolders(old) === withoutFolders(w));
+    if (moved) gone.delete(moved[0]);
+    (moved ? preExisting : breaks).push(wiring(w));
+  }
+  fixed.push(...gone.values());
+
+  const failedBefore = new Set(unreadable(base));
+  for (const w of unreadable(head)) if (!failedBefore.has(w)) unsure.push({ kind: "parse", title: w, detail: w });
 
   const renamedTo = new Set(renames.values());
   return {
-    ok: !breaks.length, breaks, unsure, preExisting, fixed,
+    ok: !breaks.length, breaks, unsure, preExisting, fixed, empty: nothingToCompare(head, headLinks.length),
     endpoints: {
       added: added.filter((e) => !renamedTo.has(e)).map(label),
       removed: removed.filter((e) => !renames.has(e)).map(label),
@@ -165,13 +189,18 @@ export function renderDiff(d: ContractDiff, against: string): string {
     if (!fs.length) return;
     out.push("", `${title} (${fs.length}):`);
     for (const f of fs.slice(0, max)) {
-      out.push(`  ${mark} ${f.kind === "wiring" ? f.detail : `${f.title}  ${f.at}`}`);
+      out.push(`  ${mark} ${f.kind !== "call" ? f.detail : `${f.title}  ${f.at}`}`);
       if (f.kind === "call") out.push(`      ${f.detail}`);
       if (f.screens?.length) out.push(`      screens: ${f.screens.join(", ")}`);
     }
     if (fs.length > max) out.push(`  … ${fs.length - max} more`);
   };
-  out.push(d.ok
+  const unread = d.unsure.filter((f) => f.kind === "parse").length;
+  out.push(d.ok && d.empty
+    ? `? Nothing was checked: ${d.empty}.`
+    : d.ok && unread
+    ? `? Can't confirm: ${unread} changed file${unread > 1 ? "s" : ""} could not be read properly, so connections in ${unread > 1 ? "them" : "it"} may be missed. Nothing else broke compared with ${against}.`
+    : d.ok
     ? `✓ No broken connections compared with ${against}.`
     : `✗ ${d.breaks.length} connection${d.breaks.length > 1 ? "s" : ""} broken compared with ${against}.`);
   out.push(`  checked ${d.checked.frontendCalls} frontend calls against ${d.checked.endpoints} endpoints`);

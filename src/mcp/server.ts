@@ -15,15 +15,18 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { indexBackend } from "../indexers/project.js";
 import { detectProject } from "../indexers/detect.js";
-import { loadGraph, saveGraph } from "../graph/store.js";
+import { saveGraph } from "../graph/store.js";
 import { matchEndpoint, traceEndpoint, renderTraceText } from "../trace/backend.js";
 import { endpointSequence, flowSequence, buildDiagramModel } from "../render/mermaid.js";
 import { renderDiagramHtml } from "../render/html.js";
-import { writeFile } from "node:fs/promises";
+import { stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { listFiles } from "../indexers/files.js";
 import path from "node:path";
 import type { FlowGraph } from "../graph/types.js";
 import { indexFrontend, type FrontendIndex } from "../indexers/frontend.js";
-import { loadFrontend, saveFrontend } from "../graph/store.js";
+import { saveFrontend } from "../graph/store.js";
 import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "../trace/flow.js";
 
 import { renderDiff } from "../trace/diff.js";
@@ -32,29 +35,43 @@ import { VERSION } from "../version.js";
 
 const server = new McpServer({ name: "flowtrace", version: VERSION });
 
-const cache = new Map<string, FlowGraph>();
-async function graphFor(backend: string): Promise<FlowGraph> {
-  let g = cache.get(backend);
-  if (!g) {
-    try { g = await loadGraph(backend); }
-    catch { g = await indexBackend(backend); await saveGraph(g); }
-    cache.set(backend, g);
+/**
+ * Agents edit files between calls, so an index is only reused while the files it came from are
+ * unchanged. (Indexes on disk are ignored here: they may be from another day or branch.)
+ */
+async function fingerprint(root: string): Promise<string> {
+  const h = createHash("sha1");
+  for (const f of await listFiles(root)) {
+    try { const s = await stat(path.join(root, f)); h.update(`${f}\0${s.size}\0${s.mtimeMs}\n`); } catch { /* dead symlink, or just deleted */ }
   }
-  return g;
+  return h.digest("hex");
 }
+function freshCache<T>(build: (root: string) => Promise<T>) {
+  const held = new Map<string, { print: string; value: Promise<T> }>();
+  return async (dir: string): Promise<T> => {
+    const root = path.resolve(dir);
+    if (!existsSync(root)) throw new Error(`${root} does not exist. Pass an absolute path.`);
+    const print = await fingerprint(root);
+    const hit = held.get(root);
+    if (hit?.print === print) return hit.value;
+    const value = build(root);
+    held.set(root, { print, value });
+    value.catch(() => held.delete(root)); // don't remember failures
+    return value;
+  };
+}
+const graphFor = freshCache<FlowGraph>(async (root) => { const g = await indexBackend(root); await saveGraph(g); return g; });
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
 const backendArg = z.string().describe("Absolute path to the backend project root (Spring Boot, Express or Django)");
 
 server.registerTool(
   "index_backend",
   {
-    description: "Parse a backend — Spring Boot (controllers, OpenAPI, services, JPA, SQL), Express (routers, middleware, Mongoose/Sequelize/Prisma/SQL) or Django/DRF (urls, ViewSets, models) — and cache the graph. Warnings include broken wiring (unmounted routers, never-included urls.py, missing requires). Run again after big code changes.",
+    description: "Parse a backend — Spring Boot (controllers, OpenAPI, services, JPA, SQL), Express (routers, middleware, Mongoose/Sequelize/Prisma/SQL) or Django/DRF (urls, ViewSets, models) — and cache the graph. Warnings include broken wiring (unmounted routers, never-included urls.py, missing requires). Optional: the other tools index on demand and notice edits by themselves.",
     inputSchema: { backend: backendArg },
   },
   async ({ backend }) => {
-    const g = await indexBackend(backend);
-    await saveGraph(g);
-    cache.set(backend, g);
+    const g = await graphFor(backend);
     return text(`Indexed ${g.framework} backend: ${g.endpoints.length} endpoints, ${g.nodes.length} nodes, ${g.edges.length} edges.` +
       (g.warnings.length ? `\nWarnings:\n- ${g.warnings.slice(0, 20).join("\n- ")}` : ""));
   },
@@ -115,16 +132,11 @@ server.registerTool(
   },
 );
 
-const feCache = new Map<string, FrontendIndex>();
-async function frontendFor(frontend: string): Promise<FrontendIndex> {
-  let ix = feCache.get(frontend);
-  if (!ix) {
-    try { ix = await loadFrontend(frontend); }
-    catch { ix = await indexFrontend(frontend, { exclude: await backendFilesIn(frontend) }); await saveFrontend(ix); }
-    feCache.set(frontend, ix);
-  }
+const frontendFor = freshCache<FrontendIndex>(async (root) => {
+  const ix = await indexFrontend(root, { exclude: await backendFilesIn(root) });
+  await saveFrontend(ix);
   return ix;
-}
+});
 /** In a repo with both sides (React + Express), keep server files out of the frontend index. */
 async function backendFilesIn(root: string): Promise<string[]> {
   try { const d = await detectProject(root); return d.backend ? (await graphFor(root)).files ?? [] : []; } catch { return []; }
@@ -138,9 +150,7 @@ server.registerTool(
     inputSchema: { frontend: frontendArg },
   },
   async ({ frontend }) => {
-    const ix = await indexFrontend(frontend, { exclude: await backendFilesIn(frontend) });
-    await saveFrontend(ix);
-    feCache.set(frontend, ix);
+    const ix = await frontendFor(frontend);
     return text(`Indexed ${ix.framework.join(", ") || "js/ts"} frontend: ${ix.apiCalls.length} API calls, ${ix.units.filter((u) => u.kind === "component").length} components.` +
       (Object.keys(ix.env).length ? `\nBase URLs: ${Object.entries(ix.env).map(([k, v]) => `${k}=${v}`).join(", ")}` : "") +
       (ix.warnings.length ? `\nWarnings:\n- ${ix.warnings.join("\n- ")}` : ""));
@@ -218,8 +228,6 @@ server.registerTool(
   },
   async ({ frontend, backend, base, backend_base }) => {
     const r = await verifyChange({ frontend, backend, base, backendBase: backend_base });
-    if (backend && r.head.backend) cache.set(backend, r.head.backend);
-    if (frontend && r.head.frontend) feCache.set(frontend, r.head.frontend);
     const notes: string[] = [];
     if (!r.changed) notes.push(`Nothing differs from ${r.against}, so this checked no change. If you already committed, pass base (e.g. "main").`);
     if (!frontend || !backend) notes.push(`Only the ${frontend ? "frontend" : "backend"} was given, so calls were not matched to routes. Pass both paths for a full check.`);

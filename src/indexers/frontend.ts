@@ -9,7 +9,7 @@
 import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import path from "node:path";
-import { getParser, walk, type SyntaxNode, type Lang } from "../parse/treesitter.js";
+import { parseSource, walk, type SyntaxNode, type Lang, withTrees } from "../parse/treesitter.js";
 import { listFiles } from "./files.js";
 import type { HttpMethod, Location } from "../graph/types.js";
 
@@ -83,7 +83,9 @@ type Part = { lit: string } | { v: string };
 const HTTP_VERBS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|docs|scripts|tools|public|static)\//;
 
-export async function indexFrontend(rootDir: string, opts: { exclude?: string[] } = {}): Promise<FrontendIndex> {
+export const indexFrontend = (rootDir: string, opts: { exclude?: string[] } = {}): Promise<FrontendIndex> => withTrees(() => indexFrontendFiles(rootDir, opts));
+
+async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] }): Promise<FrontendIndex> {
   const root = path.resolve(rootDir);
   const all = await listFiles(root);
   const warnings: string[] = [];
@@ -123,8 +125,7 @@ export async function indexFrontend(rootDir: string, opts: { exclude?: string[] 
 async function parseFile(root: string, file: string, allFiles: string[], aliases: [string, string][]): Promise<FileCtx> {
   const src = await readFile(path.join(root, file), "utf8");
   const lang: Lang = file.endsWith(".ts") ? "typescript" : "tsx"; // tsx grammar also parses js/jsx
-  const tree = (await getParser(lang)).parse(src);
-  const rootNode = tree.rootNode;
+  const rootNode = await parseSource(lang, src);
   const ctx: FileCtx = { file, src, root: rootNode, imports: new Map(), topLevel: new Map(), exports: new Map(), classes: new Map() };
 
   for (const stmt of rootNode.namedChildren) {

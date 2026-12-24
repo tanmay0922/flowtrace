@@ -6,7 +6,8 @@ import { saveFrontend, saveGraph } from "../graph/store.js";
 import { detectProject } from "../indexers/detect.js";
 import { indexFrontend } from "../indexers/frontend.js";
 import { indexBackend } from "../indexers/project.js";
-import { diffContract, type ContractDiff, type Side } from "./diff.js";
+import { hasSyntaxError } from "../parse/treesitter.js";
+import { diffContract, type ContractDiff, type Finding, type Side } from "./diff.js";
 
 export interface VerifyOptions {
   frontend?: string;
@@ -30,12 +31,21 @@ export async function verifyChange(o: VerifyOptions): Promise<VerifyResult> {
   try {
     const fe = frontend ? await take(frontend, o.base) : undefined;
     const be = same ? fe : backend ? await take(backend, o.backendBase ?? o.base) : undefined;
-    const head = await indexSides(frontend, backend);
     const base = await indexSides(fe?.dir, be?.dir);
+    let head: Side;
+    const unsure: Finding[] = [];
+    if (backend && base.backend && !(await hasBackend(backend))) {
+      // the change removed the app itself (server.js, manage.py…): every call is now unanswered
+      const gone = { ...base.backend, root: backend, endpoints: [], unreachable: [], warnings: ["the backend's entry point not found in source: no Spring Boot, Express or Django app is left in this folder"] };
+      head = { backend: gone, frontend: (await indexSides(frontend, undefined)).frontend };
+    } else head = await indexSides(frontend, backend);
+    for (const [root, b] of same ? [[frontend, fe]] as const : [[frontend, fe], [backend, be]] as const) if (root && b) unsure.push(...await unreadable(root, b));
     if (head.backend) await saveGraph(head.backend);
     if (head.frontend) await saveFrontend(head.frontend);
     const ids = [...new Set(taken.map((b) => b.commit))].join(" / ");
-    return { diff: diffContract(base, head), against: `${o.base ?? "HEAD"} (${ids})`, changed: taken.some((b) => b.changed), head };
+    const diff = diffContract(base, head);
+    diff.unsure.unshift(...unsure);
+    return { diff, against: `${o.base ?? "HEAD"} (${ids})`, changed: taken.some((b) => b.changed.length > 0), head };
   } finally {
     await Promise.all(taken.map((b) => b.dispose()));
   }
@@ -50,4 +60,20 @@ async function indexSides(frontend?: string, backend?: string): Promise<Side> {
     try { const d = await detectProject(frontend); if (d.backend) exclude = (await indexBackend(frontend, d.backend)).files ?? []; } catch { /* frontend only */ }
   }
   return { backend: be, frontend: await indexFrontend(frontend, { exclude }) };
+}
+
+async function hasBackend(root: string): Promise<boolean> {
+  try { return !!(await detectProject(root)).backend; } catch { return false; }
+}
+
+/** Changed files that no longer parse (and did before): whatever they connect may be missing from the graph. */
+async function unreadable(root: string, b: Baseline): Promise<Finding[]> {
+  const out: Finding[] = [];
+  for (const f of b.changed) {
+    if (/(^|\/)node_modules\//.test(f)) continue;
+    const now = await hasSyntaxError(path.join(root, f));
+    if (!now || (await hasSyntaxError(path.join(b.dir, f)))) continue;
+    out.push({ kind: "parse", title: f, detail: `${f}:${now} has a syntax error`, at: `${f}:${now}` });
+  }
+  return out;
 }

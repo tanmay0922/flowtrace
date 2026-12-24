@@ -1,5 +1,7 @@
 import Parser from "web-tree-sitter";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createRequire } from "node:module";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 export type SyntaxNode = Parser.SyntaxNode;
@@ -30,6 +32,17 @@ function wasmPath(file: string, pkgPath: string): string {
   return req.resolve(pkgPath);
 }
 
+/**
+ * Syntax trees live in WASM memory, which the garbage collector can't see. Everything parsed inside
+ * withTrees() is freed when it finishes; the scope is per async call, so parallel runs don't
+ * free each other's trees. The result must not hold on to syntax nodes.
+ */
+const scope = new AsyncLocalStorage<Parser.Tree[]>();
+export async function withTrees<T>(fn: () => Promise<T>): Promise<T> {
+  const trees: Parser.Tree[] = [];
+  try { return await scope.run(trees, fn); } finally { for (const t of trees) t.delete(); }
+}
+
 /** Lazily create one parser per language (WASM, so no native build step). */
 export async function getParser(lang: Lang): Promise<Parser> {
   if (!initialized) {
@@ -44,6 +57,13 @@ export async function getParser(lang: Lang): Promise<Parser> {
     parsers.set(lang, p);
   }
   return p;
+}
+
+/** Parse source text; the tree is freed by the surrounding withTrees(). */
+export async function parseSource(lang: Lang, src: string): Promise<SyntaxNode> {
+  const tree = (await getParser(lang)).parse(src);
+  scope.getStore()?.push(tree);
+  return tree.rootNode;
 }
 
 /** Depth-first walk yielding every named descendant (including the node itself). */
@@ -63,4 +83,23 @@ export function childrenOfType(node: SyntaxNode, type: string): SyntaxNode[] {
 /** Strip quotes from a Java/TS string literal. */
 export function unquote(text: string): string {
   return text.replace(/^["'`]|["'`]$/g, "");
+}
+
+/** Line of the first syntax error in a file, or undefined if it parses (or isn't a language we read, or is gone). */
+export async function hasSyntaxError(file: string): Promise<number | undefined> {
+  const ext = path.extname(file).toLowerCase();
+  const lang: Lang | undefined = ({ ".java": "java", ".py": "python", ".ts": "typescript", ".tsx": "tsx", ".mts": "typescript", ".cts": "typescript", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript" } as Record<string, Lang>)[ext];
+  if (!lang) return;
+  let src: string;
+  try { src = await readFile(file, "utf8"); } catch { return; }
+  const tree = (await getParser(lang)).parse(src);
+  try {
+    if (!tree.rootNode.hasError) return;
+    const find = (n: SyntaxNode): SyntaxNode | undefined => {
+      if (n.isError || n.isMissing) return n;
+      for (const c of n.children) if (c.hasError || c.isMissing) { const hit = find(c); if (hit) return hit; }
+      return;
+    };
+    return (find(tree.rootNode)?.startPosition.row ?? 0) + 1;
+  } finally { tree.delete(); }
 }

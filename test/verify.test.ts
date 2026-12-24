@@ -1,12 +1,13 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { renderDiff } from "../src/trace/diff.js";
 import { verifyChange } from "../src/trace/verify.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -150,4 +151,85 @@ test("verify: Express repo with both sides — unmounting a router is a break, o
   assert.match(bad, /Fix the broken connections/);
   writeFileSync(idx, original);
   assert.match(await call(), /^✓ No broken connections/);
+});
+
+/** express-api in its own repo; edits are plain functions so each test reads as "what the agent did". */
+function express(t: TestContext) {
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), "ft-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  cpSync(path.join(here, "fixtures", "express-api"), dir, { recursive: true, filter: (f) => !f.includes(".flowtrace") });
+  git(dir, "init", "-q"); git(dir, "add", "-A"); git(dir, "commit", "-qm", "init");
+  return { dir, args: { frontend: dir, backend: dir } };
+}
+
+test("verify: a file left with a syntax error is never an all-clear", async (t) => {
+  const { dir, args } = express(t);
+  appendFileSync(path.join(dir, "routes/books.js"), "\nrouter.get('/x', (\n");
+  const r = await verifyChange(args);
+  assert.deepEqual(r.diff.unsure.map((f) => [f.kind, f.title]), [["parse", "routes/books.js"]]);
+  assert.match(renderDiff(r.diff, r.against), /^\? Can't confirm: 1 changed file /);
+});
+
+test("verify: moving the backend folder doesn't blame old problems on the change", async (t) => {
+  const { dir, args } = express(t);
+  mkdirSync(path.join(dir, "server"));
+  for (const f of ["server.js", "routes", "controllers", "services", "middleware", "models"]) renameSync(path.join(dir, f), path.join(dir, "server", f));
+  const { diff } = await verifyChange(args);
+  assert.deepEqual(diff.breaks, []);
+  assert.deepEqual(diff.fixed, []);
+  assert.equal(diff.preExisting.length, 3);
+});
+
+test("verify: deleting the server's entry point breaks every call instead of crashing", async (t) => {
+  const { dir, args } = express(t);
+  rmSync(path.join(dir, "server.js"));
+  const { diff } = await verifyChange(args);
+  assert.equal(diff.breaks.filter((f) => f.kind === "call").length, 2);
+  assert.ok(diff.breaks.some((f) => f.kind === "wiring" && /no Spring Boot, Express or Django app is left/.test(f.detail)));
+});
+
+test("verify: code in a git submodule is part of the old version too", async (t) => {
+  const { dir: api } = express(t);
+  const dir = mkdtempSync(path.join(realpathSync(os.tmpdir()), "ft-test-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  git(dir, "init", "-q"); git(dir, "-c", "protocol.file.allow=always", "submodule", "add", "-q", api, "app"); git(dir, "commit", "-qm", "init");
+  assert.deepEqual((await verifyChange({ frontend: dir, backend: dir })).diff.breaks, []);
+  const idx = path.join(dir, "app/routes/index.js");
+  writeFileSync(idx, readFileSync(idx, "utf8").replace("'/books'", "'/tomes'"));
+  const r = await verifyChange({ frontend: dir, backend: dir });
+  assert.equal(r.changed, true);
+  assert.equal(r.diff.breaks.length, 2);
+});
+
+test("verify: a repo without commits says so", async (t) => {
+  const { dir, args } = express(t);
+  rmSync(path.join(dir, ".git"), { recursive: true }); git(dir, "init", "-q");
+  await assert.rejects(verifyChange(args), /has no commits yet/);
+});
+
+test("MCP: other tools see edits without re-indexing, and survive parallel calls and bad paths", async (t) => {
+  const { dir } = express(t);
+  const client = new Client({ name: "test", version: "0" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: ["--import", "tsx", path.join(here, "..", "src", "mcp", "server.ts")] }));
+  t.after(() => client.close());
+  const call = async (name: string, a: object): Promise<any> => client.callTool({ name, arguments: a as any });
+  const list = async () => (await call("list_api_calls", { frontend: dir, backend: dir, only_problems: true })).content[0].text as string;
+  assert.match(await list(), /3 frontend calls: 2 matched/);
+  const idx = path.join(dir, "routes/index.js");
+  writeFileSync(idx, readFileSync(idx, "utf8").replace("'/books'", "'/tomes'"));
+  assert.match(await list(), /3 frontend calls: 0 matched/);
+  const many = await Promise.all(Array.from({ length: 8 }, () => call("verify_change", { frontend: dir, backend: dir })));
+  for (const r of many) assert.match(r.content[0].text, /^✗ 2 connections broken/);
+  const bad = await call("verify_change", { frontend: "/nope", backend: "/nope" });
+  assert.equal(bad.isError, true);
+  assert.match(bad.content[0].text, /does not exist/);
+  assert.match(await list(), /0 matched/, "server is still alive");
+});
+
+test("verify: a frontend whose calls can't be seen is 'nothing checked', not an all-clear", async (t) => {
+  const { dir, args } = express(t);
+  writeFileSync(path.join(dir, "client/src/BookPage.jsx"), "import { useQuery } from '@apollo/client';\nexport default function BookPage() { const { data } = useQuery(BOOK); return <div>{data?.title}</div>; }\n");
+  git(dir, "commit", "-qam", "graphql");
+  const r = await verifyChange(args);
+  assert.match(renderDiff(r.diff, r.against), /^\? Nothing was checked: no HTTP calls were found/);
 });

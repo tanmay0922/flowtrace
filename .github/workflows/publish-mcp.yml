@@ -1,0 +1,35 @@
+name: Publish MCP server
+
+# Publishes flowtrace-mcp to npm (if this version isn't there yet) and lists it on the MCP Registry.
+# npm: needs an NPM_TOKEN secret, or publish that version by hand first. Registry: signs in with GitHub OIDC, no secret.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - run: npm ci
+      - run: npm test
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          V=$(node -p "require('./package.json').version")
+          if [ -n "$(npm view "flowtrace-mcp@$V" version 2>/dev/null)" ]; then echo "flowtrace-mcp@$V is already on npm"; exit 0; fi
+          if [ -z "$NODE_AUTH_TOKEN" ]; then echo "::error::flowtrace-mcp@$V is not on npm and there is no NPM_TOKEN secret. Run 'npm publish' once, then re-run this."; exit 1; fi
+          npm publish --provenance --access public
+      - name: Publish to the MCP Registry
+        run: |
+          curl -fsSL https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz | tar xz mcp-publisher
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish

@@ -12,7 +12,7 @@
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { getParser, walk, type SyntaxNode } from "../parse/treesitter.js";
+import { parseSource, walk, type SyntaxNode, withTrees } from "../parse/treesitter.js";
 import { listFiles } from "./files.js";
 import { sqlTables, looksLikeSql } from "./sql.js";
 import type { Endpoint, FlowGraph, GraphEdge, GraphNode, HttpMethod } from "../graph/types.js";
@@ -74,7 +74,9 @@ interface PyMod {
 
 interface DjModel { name: string; table: string; columns: Record<string, string>; file: string; line: number; app: string }
 
-export async function indexDjangoBackend(rootDir: string): Promise<FlowGraph> {
+export const indexDjangoBackend = (rootDir: string): Promise<FlowGraph> => withTrees(() => indexDjangoBackendFiles(rootDir));
+
+async function indexDjangoBackendFiles(rootDir: string): Promise<FlowGraph> {
   const root = path.resolve(rootDir);
   const files = (await listFiles(root)).filter((f) => f.endsWith(".py") && !/(^|\/)(migrations|venv|\.venv|env|site-packages|tests?)\//.test(f));
   return new DjangoIndexer(root, files).run();
@@ -140,7 +142,7 @@ class DjangoIndexer {
 
   private async parse(file: string): Promise<PyMod> {
     const src = await readFile(path.join(this.root, file), "utf8");
-    const root = (await getParser("python")).parse(src).rootNode;
+    const root = await parseSource("python", src);
     const rel = this.base && file.startsWith(this.base + "/") ? file.slice(this.base.length + 1) : file;
     const dotted = rel.replace(/\.py$/, "").replace(/\/__init__$/, "").split("/").join(".");
     const m: PyMod = { file, dotted, app: dotted.split(".")[0], root, imports: new Map(), classes: new Map(), functions: new Map(), assigns: new Map() };

@@ -10,7 +10,7 @@
  */
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import { getParser, walk, type SyntaxNode } from "../parse/treesitter.js";
+import { parseSource, walk, type SyntaxNode, withTrees } from "../parse/treesitter.js";
 import { listFiles } from "./files.js";
 import { sqlTables, looksLikeSql } from "./sql.js";
 import type { Endpoint, FlowGraph, GraphEdge, GraphNode, HttpMethod } from "../graph/types.js";
@@ -44,7 +44,9 @@ interface Reg { kind: "route" | "use"; method?: HttpMethod; path: string; args: 
 
 type Fn = { id: string; name: string; mod: Mod; node: SyntaxNode; role: string };
 
-export async function indexExpressBackend(rootDir: string): Promise<FlowGraph> {
+export const indexExpressBackend = (rootDir: string): Promise<FlowGraph> => withTrees(() => indexExpressBackendFiles(rootDir));
+
+async function indexExpressBackendFiles(rootDir: string): Promise<FlowGraph> {
   const root = path.resolve(rootDir);
   const all = await listFiles(root);
   const jsFiles = all.filter((f) => /\.(c|m)?[jt]s$/.test(f) && !f.endsWith(".d.ts") && !/\.(test|spec)\.[jt]s$/.test(f) && !SKIP_DIR.test(f));
@@ -123,8 +125,7 @@ class ExpressIndexer {
 
   private async parse(file: string): Promise<Mod> {
     const src = await readFile(path.join(this.root, file), "utf8");
-    const parser = await getParser(file.endsWith(".ts") ? "typescript" : "javascript");
-    const root = parser.parse(src).rootNode;
+    const root = await parseSource(file.endsWith(".ts") ? "typescript" : "javascript", src);
     const m: Mod = { file, src, root, requires: new Map(), functions: new Map(), exports: new Map(), routers: new Set(), apps: new Set(), models: new Map(), locals: new Map() };
 
     for (const stmt of root.namedChildren) {
