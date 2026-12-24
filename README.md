@@ -31,14 +31,14 @@ See [vscode/README.md](vscode/README.md). In Cursor, install the `.vsix` from a
 No install needed (Node 20+):
 
 ```bash
-npx -y github:tanmay0922/flowtrace check  ./my-app                 # CI gate: drift + broken wiring, exit 1 on problems
-npx -y github:tanmay0922/flowtrace calls  ./my-app                 # every frontend call → the backend handler it hits
-npx -y github:tanmay0922/flowtrace flow   ./my-app OrderPage       # full round trip from a component
-npx -y github:tanmay0922/flowtrace trace  ./my-api '/orders/{id}' -m GET   # one endpoint, down to the tables
+npx -y flowtrace-mcp check  ./my-app                 # CI gate: drift + broken wiring, exit 1 on problems
+npx -y flowtrace-mcp calls  ./my-app                 # every frontend call → the backend handler it hits
+npx -y flowtrace-mcp flow   ./my-app OrderPage       # full round trip from a component
+npx -y flowtrace-mcp trace  ./my-api '/orders/{id}' -m GET   # one endpoint, down to the tables
 ```
 
 Pass one path when the frontend and backend live in the same repo, or two (`<frontend> <backend>`) when they don't.
-Or install it: `npm i -g github:tanmay0922/flowtrace`, then run `flowtrace …`.
+Or install it: `npm i -g flowtrace-mcp`, then run `flowtrace …`.
 
 ## Found in the wild
 
@@ -76,8 +76,8 @@ Add `--mermaid` to get the same flow as a sequence diagram.
 ## Diagrams
 
 ```bash
-npx -y github:tanmay0922/flowtrace diagram ./my-app             # → flowtrace-my-app.html
-npx -y github:tanmay0922/flowtrace diagram ./my-app -o ARCHITECTURE.md   # Mermaid markdown, renders on GitHub
+npx -y flowtrace-mcp diagram ./my-app             # → flowtrace-my-app.html
+npx -y flowtrace-mcp diagram ./my-app -o ARCHITECTURE.md   # Mermaid markdown, renders on GitHub
 ```
 
 One self-contained page you can open or share:
@@ -164,11 +164,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: 22 }
-      - run: npx -y github:tanmay0922/flowtrace check .
+      - run: npx -y flowtrace-mcp check .
 ```
 
 To fail only on problems the PR itself introduces, check out the full history (`with: { fetch-depth: 0 }`) and run
-`npx -y github:tanmay0922/flowtrace diff . --base origin/main` instead.
+`npx -y flowtrace-mcp diff . --base origin/main` instead.
 
 The PR fails when someone renames a route the UI still calls, forgets to mount a router, or calls `DELETE` on a
 `GET`/`PUT`-only endpoint.
@@ -176,13 +176,13 @@ The PR fails when someone renames a route the UI still calls, forgets to mount a
 ## Use it from your AI agent (MCP)
 
 ```bash
-claude mcp add flowtrace -- npx -y github:tanmay0922/flowtrace
+claude mcp add flowtrace -- npx -y flowtrace-mcp
 ```
 
 For Cursor and other MCP clients:
 
 ```json
-{ "mcpServers": { "flowtrace": { "command": "npx", "args": ["-y", "github:tanmay0922/flowtrace"] } } }
+{ "mcpServers": { "flowtrace": { "command": "npx", "args": ["-y", "flowtrace-mcp"] } } }
 ```
 
 **`verify_change`** is the one to know. After an agent edits an API or a frontend call, it compares the code on disk with
