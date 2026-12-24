@@ -97,6 +97,8 @@ Drag to pan, scroll to zoom, and "Copy Mermaid" pastes any diagram into your doc
 ## What it understands
 
 **Frontend**
+- Calls behind your own wrappers: `api.get(path)`, `const { get } = useApi()`, client classes, URL helpers and
+  `request({ url, method })`, followed through as many layers as you have
 - Angular `HttpClient` (`inject(HttpClient)` or constructor injection), axios (incl. `axios.create({ baseURL })`
   instances imported from other files), `fetch` (method from the options object)
 - URLs built from string concatenation, template strings, class fields, local variables, imported constants,
@@ -130,8 +132,7 @@ that exists but isn't wired up, or the closest real route (`"jobs" vs "job-listi
 - `export const POST = withAuth(…)`, `createRoute({ handler })`, `export { handler as GET }`, `export { GET } from …`
 - `middleware.ts` / `proxy.ts` with its `matcher`, tsconfig aliases, monorepo packages, service classes and barrel files
 - Prisma tables and columns from `schema.prisma` (`@@map` included), whatever the client variable is called
-- Not yet: server actions, tRPC, Drizzle, and `fetch` hidden inside your own `api.get()` wrapper. `check` tells you how
-  many calls it could read, so you can see when that matters.
+- Not yet: server actions, tRPC, Drizzle. `check` tells you how many calls it could read, so you can see when that matters.
 
 **Spring Boot**
 - `@GetMapping` / `@PostMapping` / `@RequestMapping` (incl. `method=`), class prefixes, `${placeholders}`

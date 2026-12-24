@@ -245,9 +245,9 @@ class NextIndexer extends ExpressIndexer {
     const src = (await this.read(f)).replace(/\/\*[\s\S]*?\*\/(?!["'`])|^\s*\/\/.*$/gm, "");
     out.basePath = /\bbasePath\s*:\s*["'`](\/[^"'`$]*)["'`]/.exec(src)?.[1].replace(/\/$/, "") ?? "";
     const template = (u: string) => u.split(/[?#]/)[0].split("/").map((seg) => seg.replace(/^:(\w+)\*$/, "{...$1?}").replace(/^:(\w+)\+$/, "{...$1}").replace(/^:(\w+)$/, "{$1}")).join("/").replace(/(.)\/$/, "$1");
-    // each entry runs from one `source:` to the next; headers() entries have no destination
-    for (const entry of src.split(/\bsource\s*:\s*(?=["'`])/).slice(1)) {
-      const from = /^["'`](\/[^"'`$]*)["'`]/.exec(entry)?.[1];
+    for (const hit of src.matchAll(/\bsource\s*:\s*["'`](\/[^"'`$]*)["'`]/g)) {
+      const from = hit[1];
+      const entry = objectAround(src, hit.index); // headers() entries have no destination
       const at = entry.search(/\bdestination\b/);
       // `has` / `missing` rules only apply to some hosts, cookies or headers: they prove nothing about a normal call
       if (!from || at < 0 || /[()]/.test(from) || /\b(has|missing)\s*:\s*\[/.test(entry)) continue;
@@ -288,6 +288,14 @@ interface NextConfig { basePath: string; external: string[]; forwards: { from: s
 interface Handler { method: HttpMethod; line: number; fn?: Fn; before: Before }
 
 const dirOf = (f: string) => (f.includes("/") ? f.slice(0, f.lastIndexOf("/")) : "");
+
+/** The text of the { … } that contains position `at`. */
+function objectAround(src: string, at: number): string {
+  let start = at, end = at;
+  for (let d = 0; start > 0; start--) { const c = src[start]; if (c === "}") d++; else if (c === "{" && d-- === 0) break; }
+  for (let d = 0; end < src.length; end++) { const c = src[end]; if (c === "{") d++; else if (c === "}" && d-- === 0) break; }
+  return src.slice(start, end + 1);
+}
 
 /** Does a middleware matcher like "/api/:path*" or "/((?!_next|api/auth).*)" cover this route? */
 function matches(pattern: string, route: string): boolean {

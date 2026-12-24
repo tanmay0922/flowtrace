@@ -38,6 +38,7 @@ and no AI guesses the wiring.
 |---|---|
 | Spring Boot (annotations, OpenAPI-generated interfaces, JPA, raw SQL, interceptors) | React, Next.js |
 | Express (routers across files, middleware order, Mongoose / Sequelize / Prisma / SQL) | Angular (`HttpClient`, `inject()`) |
+| Next.js API routes (`app/**/route.ts`, `pages/api`, Prisma) | your own wrappers around them (`api.get()`, `useApi()`) |
 | Django / DRF (urls, routers, ViewSets, generic views, models) | axios (incl. `axios.create`), `fetch` |
 
 ## Setup

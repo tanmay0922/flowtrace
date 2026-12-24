@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Next.js API routes as a backend (`app/**/route.ts`, `pages/api`), followed down to Prisma tables
+- Calls hidden behind your own wrappers, like `api.get(path)` or `const { get } = useApi()`, are now found
+- Fewer false alarms: third-party APIs, files in `public/`, and URLs only known at run time are left alone
+- `@/` imports work with the default Next.js `tsconfig.json`
+- Django views that use `get_queryset()` show their tables
+- Fixed: memory grew with every re-index
+
 ## 0.1.0
 
 First release.

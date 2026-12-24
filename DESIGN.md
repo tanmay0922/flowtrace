@@ -114,6 +114,9 @@ Verified on the real `spring-petclinic-angular` + `spring-petclinic-rest` pair: 
   Same-origin apps need exact path matches, literal segments beat `{id}`, and calls whose host or path is only known at
   run time are "not checked" instead of broken. `check` fails when it had nothing to check. Tried on taxonomy, umami,
   ai-chatbot, dub and formbricks.
+- **v0.9 (done):** HTTP wrappers. A call whose URL or method comes from a parameter is a wrapper; each caller is evaluated
+  with its own arguments (`draftsAt` / `wrapperCalls` in `indexers/frontend.ts`), through hooks, classes, barrels and URL
+  helpers, with a step budget so branches can't explode. Django `get_queryset()`. Files in `public/`.
 - **M7:** NestJS decorators, FastAPI, Flask; Django function-view call graph into services; field lineage.
 - **Later:** local web UI (click a component, see the trace); runtime verification from browser HAR /
   OpenTelemetry spans; more backends (Express/Nest, FastAPI).

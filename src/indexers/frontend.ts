@@ -30,6 +30,10 @@ export interface ApiCall {
   responseType?: string;          // get<Owner[]> -> Owner[]
   /** Parts of the URL we could not resolve to text (base URL variables etc.). */
   unresolved: string[];
+  /** Written inside a wrapper like get(path) that nobody calls with a readable URL. */
+  wrapper?: true;
+  /** Answered by a file in public/, not by the backend. */
+  asset?: true;
 }
 
 export type UnitKind = "component" | "service" | "hook" | "function" | "class";
@@ -76,9 +80,13 @@ interface FileCtx {
   topLevel: Map<string, SyntaxNode>;                        // const/let/function name -> value / declaration node
   exports: Map<string, string>;                             // exported name -> local name
   classes: Map<string, ClassInfo>;
+  stars: string[];                                          // export * from
 }
 
-type Part = { lit: string } | { v: string };
+/** `param`: the variable is a parameter of a function around the call, so its callers know the value. */
+type Part = { lit: string } | { v: string; param?: boolean };
+interface Draft { client: ApiCall["client"]; method: ApiCall["method"]; methodParam?: boolean; parts: Part[]; urlNode: SyntaxNode; typeArgs?: string }
+type Verb = { method: ApiCall["method"]; param?: boolean };
 
 const HTTP_VERBS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
 const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|playwright|docs|scripts|tools|public|static)\//;
@@ -90,7 +98,7 @@ async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] })
   const all = await listFiles(root);
   const warnings: string[] = [];
   const exclude = new Set(opts.exclude ?? []);
-  const srcFiles = all.filter((f) => /\.(ts|tsx|js|jsx|mjs)$/.test(f) && !SKIP_FILE.test(f) && !/\.config\.[jt]s$/.test(f) && !exclude.has(f));
+  const srcFiles = all.filter((f) => /\.(ts|tsx|js|jsx|mjs)$/.test(f) && !SKIP_FILE.test(f) && !/\.config\.[jt]s$/.test(f));
 
   const env = await readDotEnv(root, all);
   const aliases = await readPathAliases(root);
@@ -98,11 +106,20 @@ async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] })
   const files = new Map<string, FileCtx>();
   for (const f of srcFiles) {
     try { files.set(f, await parseFile(root, f, srcFiles, aliases)); }
-    catch (e) { warnings.push(`parse failed: ${f} (${(e as Error).message})`); }
+    catch (e) { if (exclude.has(f)) continue; warnings.push(`parse failed: ${f} (${(e as Error).message})`); }
   }
 
-  const ix = new Indexer(files, env, warnings);
+  const ix = new Indexer(files, env, warnings, exclude);
   ix.run();
+
+  // fetch('/locales/en.json') is served from public/
+  const assets = all.filter((f) => /(^|\/)public\//.test(f)).map((f) => f.replace(/^(.*\/)?public\//, "/"));
+  for (const c of assets.length ? ix.apiCalls : []) {
+    const p = c.url.replace(/^\{[^}]*\}(?=\/)/, "").split(/[?#]/)[0];
+    if (!p.startsWith("/") || !/\.\w+$/.test(p)) continue;
+    const re = new RegExp(`^${p.split(/\{[^}]*\}/).map((x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("[^/]+")}$`);
+    if (assets.some((a) => re.test(a))) c.asset = true;
+  }
 
   let pkg: any = {};
   if (all.includes("package.json")) {
@@ -130,7 +147,7 @@ async function parseFile(root: string, file: string, allFiles: string[], aliases
   const src = await readFile(path.join(root, file), "utf8");
   const lang: Lang = file.endsWith(".ts") ? "typescript" : "tsx"; // tsx grammar also parses js/jsx
   const rootNode = await parseSource(lang, src);
-  const ctx: FileCtx = { file, src, root: rootNode, imports: new Map(), topLevel: new Map(), exports: new Map(), classes: new Map() };
+  const ctx: FileCtx = { file, src, root: rootNode, imports: new Map(), topLevel: new Map(), exports: new Map(), classes: new Map(), stars: [] };
 
   for (const stmt of rootNode.namedChildren) {
     if (stmt.type === "import_statement") {
@@ -152,6 +169,20 @@ async function parseFile(root: string, file: string, allFiles: string[], aliases
       continue;
     }
     const isExport = stmt.type === "export_statement";
+    const from = isExport ? stmt.childForFieldName("source") : undefined;
+    if (from) {
+      const target = resolveModule(file, unquoteJs(from.text), allFiles, aliases);
+      const clause = stmt.namedChildren.find((c) => c.type === "export_clause");
+      if (!clause) ctx.stars.push(target);
+      for (const spec of clause?.namedChildren ?? []) {
+        // export { a as b } from './x': an import and an export in one
+        const name = spec.childForFieldName("name")?.text ?? spec.text;
+        const alias = spec.childForFieldName("alias")?.text ?? name;
+        ctx.imports.set(`export:${alias}`, { from: target, imported: name });
+        ctx.exports.set(alias, `export:${alias}`);
+      }
+      continue;
+    }
     const decl = isExport ? stmt.childForFieldName("declaration") ?? stmt.namedChildren.find((c) => c.type !== "decorator") : stmt;
     if (!decl) continue;
     if (isExport && stmt.text.startsWith("export default")) {
@@ -273,17 +304,33 @@ async function readDotEnv(root: string, files: string[]): Promise<Record<string,
 /* Indexing                                                            */
 /* ------------------------------------------------------------------ */
 
-interface Scope { ctx: FileCtx; cls?: ClassInfo; fn?: SyntaxNode; at?: number }
+interface Bound { node: SyntaxNode; scope: Scope }
+interface Scope {
+  ctx: FileCtx; cls?: ClassInfo; fn?: SyntaxNode; at?: number;
+  /** Arguments of the call that got us here, by parameter name. undefined = not passed. */
+  bind?: Map<string, Bound | undefined>;
+  /** Scope of the function this one is written in (a callback inside a hook). */
+  outer?: Scope;
+}
+interface Callee { fn: SyntaxNode; scope: Scope; key: string }
+const MAX_HOPS = 6;
 
 class Indexer {
   units = new Map<string, Unit>();
   apiCalls: ApiCall[] = [];
   usedEnv: Record<string, string> = {};
+  private expanded = new Set<string>();                       // wrappers whose callers were resolved
+  private generic: { call: ApiCall; owners: string[] }[] = [];   // the calls written inside those wrappers
+  /** Evaluation steps left for one URL: branches multiply, so depth alone is no limit. */
+  private fuel = 0;
+  private innerCache = new Map<string, SyntaxNode[] | "busy">();
+  private localCache = new Map<string, Map<string, SyntaxNode[]>>();
 
-  constructor(private files: Map<string, FileCtx>, private env: Record<string, string>, private warnings: string[]) {}
+  constructor(private files: Map<string, FileCtx>, private env: Record<string, string>, private warnings: string[], private serverFiles = new Set<string>()) {}
 
   run() {
     for (const ctx of this.files.values()) {
+      if (this.serverFiles.has(ctx.file)) continue; // kept only for the helpers it shares with the browser code
       for (const ci of ctx.classes.values()) {
         const kind: UnitKind = ci.decorators.includes("Component") ? "component"
           : ci.decorators.includes("Injectable") || /Service$/.test(ci.name) ? "service" : "class";
@@ -313,6 +360,10 @@ class Indexer {
         }
       }
     }
+    // fetch(url) inside a wrapper says nothing once every caller is known by its real URL
+    const gone = new Set(this.generic.filter((g) => g.owners.some((o) => this.expanded.has(o))).map((g) => g.call));
+    this.apiCalls = this.apiCalls.filter((c) => !gone.has(c));
+    for (const c of gone) { const u = this.units.get(c.unitId); if (u) u.apiCalls = u.apiCalls.filter((id) => this.apiCalls.some((a) => a.id === id && a.unitId === u.id)); }
     // drop units with nothing interesting; keep components always
     for (const [id, u] of this.units) {
       if (u.kind !== "component" && !u.calls.length && !u.apiCalls.length) this.units.delete(id);
@@ -327,8 +378,20 @@ class Indexer {
       for (const n of walk(r)) {
         if (n.type !== "call_expression") continue;
         const scope: Scope = { ctx, cls, fn: fieldsOnly ? undefined : fn, at: n.startIndex };
-        const api = this.asApiCall(n, scope, id);
-        if (api) { this.apiCalls.push(api); unit.apiCalls.push(api.id); continue; }
+        const drafts = this.draftsAt(n, scope);
+        if (drafts.length) {
+          for (const d of drafts) {
+            const api = this.toApiCall(d, n, ctx, id);
+            this.apiCalls.push(api); unit.apiCalls.push(api.id);
+            if (this.isGeneric(d)) {
+              const owners: string[] = [fnKey(ctx, fn)];
+              for (let f = enclosingFn(n); f && f.startIndex > fn.startIndex; f = enclosingFn(f)) owners.push(fnKey(ctx, f));
+              api.wrapper = true;
+              this.generic.push({ call: api, owners });
+            }
+          }
+          continue;
+        }
         const target = this.resolveUnitCall(n, scope);
         if (target && target !== id && !unit.calls.includes(target)) unit.calls.push(target);
       }
@@ -338,21 +401,333 @@ class Indexer {
 
   /* ---------------- HTTP call detection ---------------- */
 
-  private asApiCall(call: SyntaxNode, s: Scope, unitId: string): ApiCall | undefined {
+  /** The request(s) this call makes: directly, or by handing its arguments to a wrapper. */
+  private draftsAt(call: SyntaxNode, s: Scope, hops = 0): Draft[] {
+    const direct = this.directDraft(call, s);
+    if (direct) return [direct];
+    if (hops >= MAX_HOPS) return [];
+    const f = call.childForFieldName("function");
+    const target = f && this.resolveCallee(f, s, 0);
+    if (!target || (s.fn && target.key === fnKey(s.ctx, s.fn))) return [];
+    const inner = this.wrapperCalls(target, hops);
+    if (!inner.length) return [];
+    const bound: Scope = { ...target.scope, bind: this.bindArgs(target.fn, call, s) };
+    const out = inner.flatMap((n) => this.draftsAt(n, { ...bound, at: n.startIndex }, hops + 1));
+    if (out.length) this.expanded.add(target.key);
+    return out;
+  }
+
+  /** Calls inside a function whose URL or method only its callers know. */
+  private wrapperCalls(t: Callee, hops: number): SyntaxNode[] {
+    const hit = this.innerCache.get(t.key);
+    if (hit) return hit === "busy" ? [] : hit;
+    if (!t.fn.childForFieldName("parameters")?.namedChildren.length && !t.fn.childForFieldName("parameter")) { this.innerCache.set(t.key, []); return []; }
+    this.innerCache.set(t.key, "busy");
+    const out: SyntaxNode[] = [];
+    for (const n of walk(t.fn)) {
+      if (n.type !== "call_expression") continue;
+      if (this.draftsAt(n, { ...t.scope, bind: undefined, at: n.startIndex }, hops + 1).some((d) => this.isGeneric(d))) out.push(n);
+    }
+    this.innerCache.set(t.key, out);
+    return out;
+  }
+
+  private isGeneric(d: Draft): boolean {
+    if (d.methodParam) return true;
+    let before = "";
+    for (const p of d.parts) {
+      if ("lit" in p) { before += p.lit; if (/[?#]/.test(before)) return false; continue; }
+      if (p.param && !/query|params|search|^qs$|suffix/i.test(p.v)) {
+        if (/path|url|endpoint|route|uri|href|resource/i.test(p.v)) return true;
+        // nothing but a base in front: `${API}${x}`, `/api/${x}`
+        if (/^(https?:\/\/[^/]*)?(\{\})*\/?(api\/?)?(v\d+\/?)?$/i.test(before)) return true;
+      }
+      before += "{}";
+    }
+    return false;
+  }
+
+  private bindArgs(fn: SyntaxNode, call: SyntaxNode, s: Scope): Map<string, Bound | undefined> {
+    const out = new Map<string, Bound | undefined>();
+    const args = (call.childForFieldName("arguments")?.namedChildren ?? []).filter((a) => a.type !== "comment");
+    const single = fn.childForFieldName("parameter");
+    const params = single ? [single] : (fn.childForFieldName("parameters")?.namedChildren ?? []).filter((c) => c.type !== "comment");
+    const spread = args.findIndex((a) => a.type === "spread_element");
+    params.forEach((raw, i) => {
+      const { pattern, dflt } = readParam(raw);
+      if (spread >= 0 && i >= spread) return;              // get(...args): leave them unknown
+      const arg: Bound | undefined = args[i] ? { node: args[i], scope: s } : dflt ? { node: dflt, scope: { ctx: s.ctx } } : undefined;
+      if (pattern?.type === "identifier") out.set(pattern.text, arg);
+      // request({ url, method = 'GET' })
+      if (pattern?.type === "object_pattern") {
+        const obj = arg && this.objectOf(arg.node, arg.scope, 0);
+        for (const [key, name, d] of patternKeys(pattern)) {
+          const v = obj && objProp(obj.node, key);
+          if (v) out.set(name, { node: v, scope: obj.scope });
+          else if (obj && !hasSpread(obj.node)) out.set(name, d ? { node: d, scope: s } : undefined);
+        }
+      }
+    });
+    return out;
+  }
+
+  /** The object literal behind an expression, if there is one. */
+  private objectOf(n: SyntaxNode, s: Scope, depth: number): Bound | undefined {
+    if (depth > 8) return;
+    n = unwrap(n);
+    if (n.type === "object") return { node: n, scope: s };
+    if (n.type === "identifier" || n.type === "shorthand_property_identifier") {
+      const v = this.valueOf(n, s);
+      return v && v !== "missing" && v !== "param" ? this.objectOf(v.node, v.scope, depth + 1) : undefined;
+    }
+    return;
+  }
+
+  /** What a name stands for here: an argument, a local, a destructured property, a module constant. */
+  private valueOf(id: SyntaxNode, s: Scope): Bound | "missing" | "param" | undefined {
+    const name = id.text;
+    // parameters of functions between the name and s.fn, innermost first
+    for (let f = enclosingFn(id); f; f = enclosingFn(f)) {
+      if (isParam(f, name)) {
+        if (s.bind?.has(name)) return s.bind.get(name) ?? "missing";
+        if (!s.fn || f.startIndex >= s.fn.startIndex) return "param";
+      }
+      if (s.fn && f.startIndex <= s.fn.startIndex) break;
+    }
+    if (s.bind?.has(name)) return s.bind.get(name) ?? "missing";
+    for (let o: Scope | undefined = s; o; o = o.outer) {
+      if (o !== s && o.fn && isParam(o.fn, name)) return o.bind?.has(name) ? o.bind.get(name) ?? "missing" : "param";
+      const local = this.lookupLocal(name, o);
+      if (local) return { node: local, scope: o };
+      const d = this.destructured(name, o);
+      if (d) return d;
+    }
+    const res = this.resolveValue(name, s);
+    return res && { node: res.node, scope: { ctx: res.ctx } };
+  }
+
+  /** const { apiUrl = '' } = options */
+  private destructured(name: string, s: Scope): Bound | undefined {
+    if (!s.fn) return;
+    for (const v of this.locals(s).get(`{${name}}`) ?? []) {
+      const hit = patternKeys(v.childForFieldName("name")!).find((k) => k[1] === name);
+      const from = v.childForFieldName("value");
+      if (!hit || !from) continue;
+      const obj = this.objectOf(from, s, 0);
+      const val = obj && objProp(obj.node, hit[0]);
+      if (val) return { node: val, scope: obj.scope };
+      if (obj && hit[2] && !hasSpread(obj.node)) return { node: hit[2], scope: s };
+      const src = from.type === "identifier" ? this.valueOf(from, s) : undefined;
+      if (src === "missing" && hit[2]) return { node: hit[2], scope: s };
+    }
+    return;
+  }
+
+  /* ---------------- which function does this call? ---------------- */
+
+  private resolveCallee(f: SyntaxNode, s: Scope, depth: number): Callee | undefined {
+    if (depth > 8) return;
+    f = unwrap(f);
+    if (f.type === "identifier" || f.type === "shorthand_property_identifier") return this.functionNamed(f.text, s, depth);
+    if (f.type !== "member_expression") return;
+    const obj = unwrap(f.childForFieldName("object")!), prop = f.childForFieldName("property")?.text ?? "";
+    return this.memberFn(obj, prop, s, depth + 1);
+  }
+
+  private functionNamed(name: string, s: Scope, depth: number): Callee | undefined {
+    if (depth > 8) return;
+    for (let o: Scope | undefined = s; o; o = o.outer) {
+      if (!o.fn) continue;
+      if (isParam(o.fn, name)) { const b = o.bind?.get(name); return b && this.asFunction(b.node, b.scope, depth + 1); }
+      const local = this.locals(o).get(name)?.at(-1);
+      if (local) return this.asFunction(local, o, depth + 1);
+      // const { get, post: send } = useApi()
+      const d = this.locals(o).get(`{${name}}`)?.at(-1);
+      const key = d && patternKeys(d.childForFieldName("name")!).find((k) => k[1] === name)?.[0];
+      const from = d?.childForFieldName("value");
+      if (key && from) return this.memberFn(from, key, o, depth + 1);
+    }
+    const top = s.ctx.topLevel.get(name);
+    if (top) return this.asFunction(top, { ctx: s.ctx }, depth + 1);
+    const imp = this.resolveImport(s.ctx, name);
+    return imp?.node && this.asFunction(imp.node, { ctx: imp.ctx }, depth + 1);
+  }
+
+  private asFunction(n: SyntaxNode, s: Scope, depth: number): Callee | undefined {
+    n = unwrap(n);
+    const fn = fnNode(n);
+    if (fn) return { fn, scope: { ctx: s.ctx, cls: s.cls, fn, outer: s.fn ? s : undefined }, key: fnKey(s.ctx, fn) };
+    if (n.type === "identifier" || n.type === "member_expression") return this.resolveCallee(n, s, depth + 1);
+    return;
+  }
+
+  /** The function at `value.prop`: object literal, class instance, hook / factory result, namespace import. */
+  private memberFn(value: SyntaxNode, prop: string, s: Scope, depth: number): Callee | undefined {
+    if (depth > 8) return;
+    value = unwrap(value);
+    if (value.type === "object") {
+      for (const p of value.namedChildren) {
+        const key = unquoteJs(p.childForFieldName("key")?.text ?? p.childForFieldName("name")?.text ?? (p.type === "shorthand_property_identifier" ? p.text : ""));
+        if (key !== prop) continue;
+        if (p.type === "shorthand_property_identifier") return this.functionNamed(prop, s, depth + 1);
+        return this.asFunction(p.type === "method_definition" ? p : p.childForFieldName("value")!, s, depth + 1);
+      }
+      return;
+    }
+    if (value.type === "this" && s.cls) return this.classFn(s.ctx, s.cls, prop, depth);
+    if (value.type === "new_expression") {
+      const c = this.classNamed(value.childForFieldName("constructor")?.text ?? "", s.ctx);
+      return c && this.classFn(c.ctx, c.cls, prop, depth);
+    }
+    if (value.type === "call_expression") {
+      const inject = /^inject\(\s*(\w+)/.exec(value.text)?.[1];
+      if (inject) { const c = this.classNamed(inject, s.ctx); return c && this.classFn(c.ctx, c.cls, prop, depth); }
+      const made = this.resolveCallee(value.childForFieldName("function")!, s, depth + 1);
+      if (!made) return;
+      const scope: Scope = { ...made.scope, bind: this.bindArgs(made.fn, value, s) };
+      for (const r of returned(made.fn)) { const hit = this.memberFn(r, prop, scope, depth + 1); if (hit) return hit; }
+      return;
+    }
+    if (value.type === "member_expression") {
+      // this.api.get(): a field that is typed or initialised
+      const o = value.childForFieldName("object")!, name = value.childForFieldName("property")!.text;
+      if (o.type === "this" && s.cls) {
+        const field = s.cls.fields.get(name);
+        const c = field?.type && this.classNamed(field.type.replace(/<.*$/s, "").trim(), s.ctx);
+        if (c) return this.classFn(c.ctx, c.cls, prop, depth);
+        return field?.value && this.memberFn(field.value, prop, { ctx: s.ctx, cls: s.cls }, depth + 1);
+      }
+      return;
+    }
+    if (value.type !== "identifier") return;
+    const ns = s.ctx.imports.get(value.text);
+    if (ns?.imported === "*") { // import * as http from './http'
+      const t = this.files.get(ns.from);
+      const hit = t && this.exportOf(t, prop);
+      return hit?.node && this.asFunction(hit.node, { ctx: hit.ctx }, depth + 1);
+    }
+    const own = this.classNamed(value.text, s.ctx);
+    if (own && !s.fn) return this.classFn(own.ctx, own.cls, prop, depth);
+    const v = this.valueOf(value, s);
+    if (v && v !== "missing" && v !== "param") return this.memberFn(v.node, prop, v.scope, depth + 1);
+    return own && this.classFn(own.ctx, own.cls, prop, depth);
+  }
+
+  private classNamed(name: string, ctx: FileCtx): { ctx: FileCtx; cls: ClassInfo } | undefined {
+    const local = ctx.classes.get(name);
+    if (local) return { ctx, cls: local };
+    const r = this.resolveImport(ctx, name);
+    const cls = r?.ctx.classes.get(r.name);
+    return cls && { ctx: r!.ctx, cls };
+  }
+  private classFn(ctx: FileCtx, cls: ClassInfo, prop: string, depth: number): Callee | undefined {
+    const m = cls.methods.get(prop);
+    if (m) return { fn: m, scope: { ctx, cls, fn: m }, key: fnKey(ctx, m) };
+    const f = cls.fields.get(prop)?.value;
+    if (f) return this.asFunction(f, { ctx, cls }, depth + 1);
+    const base = /\bextends\s+(\w+)/.exec(cls.node.text.slice(0, 300).split("{")[0])?.[1];
+    const up = base && depth < 6 ? this.classNamed(base, ctx) : undefined;
+    return up && this.classFn(up.ctx, up.cls, prop, depth + 1);
+  }
+
+  /** { method } in fetch options, following spreads, defaults and arguments. */
+  private verbOf(opts: SyntaxNode | undefined, s: Scope, depth = 0): Verb {
+    if (!opts) return { method: "GET" };
+    opts = unwrap(opts);
+    if (depth > 6) return { method: "UNKNOWN" };
+    if (opts.type === "undefined") return { method: "GET" };
+    if (opts.type === "identifier") {
+      const v = this.valueOf(opts, s);
+      if (v === "missing") return { method: "GET" };
+      if (v === "param") return { method: "UNKNOWN", param: true };
+      return v ? this.verbOf(v.node, v.scope, depth + 1) : { method: "UNKNOWN" };
+    }
+    if (opts.type !== "object") return { method: "UNKNOWN" };
+    // later properties win, as in JS
+    for (const p of [...opts.namedChildren].reverse()) {
+      if (p.type === "spread_element") {
+        // ...(body && { headers }): no method in there
+        if (p.namedChildren[0]?.type !== "identifier" && !/\bmethod\b/.test(p.text)) continue;
+        const inner = p.namedChildren[0] && this.verbOf(p.namedChildren[0], s, depth + 1);
+        if (inner && inner.method !== "GET") return inner;
+        continue;
+      }
+      if (p.type === "shorthand_property_identifier" && p.text === "method") return this.verbText(p, s, depth + 1);
+      if (p.type === "pair" && unquoteJs(p.childForFieldName("key")!.text) === "method") return this.verbText(p.childForFieldName("value")!, s, depth + 1);
+    }
+    return { method: "GET" };
+  }
+  private verbText(n: SyntaxNode, s: Scope, depth: number): Verb {
+    n = unwrap(n);
+    if (depth > 8) return { method: "UNKNOWN" };
+    if (n.type === "string" || (n.type === "template_string" && !n.namedChildren.some((c) => c.type === "template_substitution"))) {
+      const t = unquoteJs(n.text).toUpperCase();
+      return { method: HTTP_VERBS.has(t.toLowerCase()) ? (t as HttpMethod) : "UNKNOWN" };
+    }
+    if (n.type === "identifier" || n.type === "shorthand_property_identifier") {
+      const v = this.valueOf(n, s);
+      if (v === "missing") return { method: "GET" };
+      if (v === "param") return { method: "UNKNOWN", param: true };
+      return v ? this.verbText(v.node, v.scope, depth + 1) : { method: "UNKNOWN" };
+    }
+    if (n.type === "binary_expression" && /^(\?\?|\|\|)$/.test(n.childForFieldName("operator")?.text ?? "")) {
+      // options.method || 'GET'
+      const left = unwrap(n.childForFieldName("left")!);
+      if (left.type === "member_expression") {
+        const o = left.childForFieldName("object")!;
+        const from = o.type === "identifier" ? this.valueOf(o, s) : undefined;
+        if (from === "param") return { method: "UNKNOWN", param: true };
+        const obj = from && from !== "missing" ? this.objectOf(from.node, from.scope, 0) : undefined;
+        if (from && from !== "missing" && !obj) return { method: "UNKNOWN" };
+        const v = obj && objProp(obj.node, left.childForFieldName("property")!.text);
+        if (v) return this.verbText(v, obj.scope, depth + 1);
+        return this.verbText(n.childForFieldName("right")!, s, depth + 1);
+      }
+      if (left.type === "identifier") {
+        const v = this.valueOf(left, s);
+        if (v === "param") return { method: "UNKNOWN", param: true };
+        return v && v !== "missing" ? this.verbText(v.node, v.scope, depth + 1) : this.verbText(n.childForFieldName("right")!, s, depth + 1);
+      }
+      return { method: "UNKNOWN" };
+    }
+    if (n.type === "member_expression") {
+      const o = n.childForFieldName("object")!;
+      const from = o.type === "identifier" ? this.valueOf(o, s) : undefined;
+      if (from === "param") return { method: "UNKNOWN", param: true };
+      const obj = from && from !== "missing" ? this.objectOf(from.node, from.scope, 0) : undefined;
+      const v = obj && objProp(obj.node, n.childForFieldName("property")!.text);
+      if (v) return this.verbText(v, obj.scope, depth + 1);
+    }
+    if (n.type === "call_expression" && /\.toUpperCase$/.test(n.childForFieldName("function")!.text)) return this.verbText(n.childForFieldName("function")!.childForFieldName("object")!, s, depth + 1);
+    return { method: "UNKNOWN" };
+  }
+
+  private toApiCall(d: Draft, call: SyntaxNode, ctx: FileCtx, unitId: string): ApiCall {
+    const { url, unresolved } = renderParts(d.parts);
+    const line = call.startPosition.row + 1;
+    const arg = call.childForFieldName("arguments")?.namedChildren[0] ?? d.urlNode;
+    return {
+      id: `${ctx.file}:${line}`, method: d.method, url, urlExpr: arg.text.replace(/\s+/g, " ").slice(0, 160), client: d.client,
+      loc: { file: ctx.file, line }, unitId, responseType: call.childForFieldName("type_arguments")?.text.replace(/^<|>$/g, "") || undefined, unresolved,
+    };
+  }
+
+  private directDraft(call: SyntaxNode, s: Scope): Draft | undefined {
+    this.fuel = 3000;
     const fnExpr = call.childForFieldName("function");
     const args = call.childForFieldName("arguments")?.namedChildren ?? [];
     if (!fnExpr) return;
 
     let client: ApiCall["client"] | undefined;
     let method: ApiCall["method"] = "UNKNOWN";
+    let verb: Verb | undefined;
     let urlNode: SyntaxNode | undefined;
     let base: Part[] = [];
 
     if (fnExpr.type === "identifier" && fnExpr.text === "fetch" && !s.ctx.imports.has("fetch")) {
       client = "fetch";
       urlNode = args[0];
-      // fetch(url, options): the verb is only known when it's written right here
-      method = !args[1] ? "GET" : args[1].type === "object" ? methodFromObj(args[1]) : "UNKNOWN";
+      verb = this.verbOf(args[1], s);
     } else if (fnExpr.type === "identifier" && /^swr(\/|$)/.test(s.ctx.imports.get(fnExpr.text)?.from ?? "")) {
       // useSWR('/api/x', fetcher), useSWR(id ? `/api/x/${id}` : null, fetcher)
       let key = args[0];
@@ -371,26 +746,19 @@ class Indexer {
       if (HTTP_VERBS.has(prop)) { method = prop.toUpperCase() as HttpMethod; urlNode = args[0]; }
       else if (prop === "request") {
         if (client === "angular-http") { method = unquoteJs(args[0]?.text ?? "").toUpperCase() as HttpMethod || "UNKNOWN"; urlNode = args[1]; }
-        else if (args[0]?.type === "object") { urlNode = objProp(args[0], "url"); method = methodFromObj(args[0]); }
+        else if (args[0]?.type === "object") { urlNode = objProp(args[0], "url"); verb = this.verbOf(args[0], s); }
       } else return;
     } else if (fnExpr.type === "identifier") {
       // axios(config) / axios(url, config) / instance(config)
       const kind = this.httpClientKind(fnExpr, s);
       if (!kind || kind.client !== "axios") return;
       client = "axios"; base = kind.base;
-      if (args[0]?.type === "object") { urlNode = objProp(args[0], "url"); method = methodFromObj(args[0]); }
-      else { urlNode = args[0]; method = args[1]?.type === "object" ? methodFromObj(args[1]) : "GET"; }
+      if (args[0]?.type === "object") { urlNode = objProp(args[0], "url"); verb = this.verbOf(args[0], s); }
+      else { urlNode = args[0]; verb = this.verbOf(args[1], s); }
     } else return;
 
     if (!client || !urlNode) return;
-    const parts = [...base, ...this.evalStr(urlNode, s, 0)];
-    const { url, unresolved } = renderParts(parts);
-    const typeArgs = call.childForFieldName("type_arguments")?.text.replace(/^<|>$/g, "");
-    const line = call.startPosition.row + 1;
-    return {
-      id: `${s.ctx.file}:${line}`, method, url, urlExpr: urlNode.text.replace(/\s+/g, " ").slice(0, 160), client,
-      loc: { file: s.ctx.file, line }, unitId, responseType: typeArgs || undefined, unresolved,
-    };
+    return { client, method: verb?.method ?? method, methodParam: verb?.param, parts: [...base, ...this.evalStr(urlNode, s, 0)], urlNode };
   }
 
   /** Is this expression an Angular HttpClient or an axios (instance)? */
@@ -440,7 +808,7 @@ class Indexer {
 
   evalStr(n: SyntaxNode | undefined | null, s: Scope, depth: number): Part[] {
     if (!n) return [{ v: "?" }];
-    if (depth > 10) return [{ v: n.text }];
+    if (depth > 60 || --this.fuel < 0) return [{ v: varName(n.text) }];
     switch (n.type) {
       case "string": return [{ lit: unquoteJs(n.text) }];
       case "template_string": {
@@ -468,16 +836,77 @@ class Indexer {
         return [...this.evalStr(n.childForFieldName("left"), s, depth + 1), ...this.evalStr(n.childForFieldName("right"), s, depth + 1)];
       }
       case "member_expression": return this.evalMember(n, s, depth);
-      case "identifier": return this.evalIdent(n.text, s, depth);
+      case "identifier": case "shorthand_property_identifier": return this.evalIdent(n, s, depth);
       case "call_expression": {
         const f = n.childForFieldName("function")?.text ?? "";
         const a0 = n.childForFieldName("arguments")?.namedChildren[0];
-        if (/^(String|encodeURIComponent|encodeURI)$/.test(f)) return [{ v: varName(a0?.text ?? "?") }];
+        if (/^(String|encodeURIComponent|encodeURI)$/.test(f)) {
+          const known = a0 ? this.evalStr(a0, s, depth + 1) : [];
+          return known.length && known.every((p) => "lit" in p && /^[\w.-]*$/.test(p.lit)) ? known : [{ v: known.length === 1 && "v" in known[0] ? known[0].v : varName(a0?.text ?? "?") }];
+        }
+        // trimming slashes or spaces doesn't change which route it is
+        const m = /\.(trim|toString|trimEnd|trimStart)\(\)$|\.replace\(\/\^?\\\/\+?\$?\/g?,\s*(''|""|``|'\/'|"\/")\)$/.exec(n.text);
+        if (m) return this.evalStr(n.childForFieldName("function")!.childForFieldName("object"), s, depth + 1);
+        const joined = this.evalJoin(n, s, depth);
+        if (joined) return joined;
+        // getApiUrl(url), buildPath(path, params): use what the helper returns
+        const callee = this.resolveCallee(n.childForFieldName("function")!, s, 0);
+        if (callee) {
+          const scope: Scope = { ...callee.scope, bind: this.bindArgs(callee.fn, n, s) };
+          const best = pickText(returned(callee.fn).map((r) => this.evalStr(r, { ...scope, at: r.startIndex }, depth + 1)));
+          if (best) return best;
+        }
+        return [{ v: varName(n.text) }];
+      }
+      case "ternary_expression": {
+        // cond ? `/api/x/${id}` : '/api/x' — either may be used; take the one that says most
+        const best = pickText([n.childForFieldName("consequence"), n.childForFieldName("alternative")].map((x) => this.evalStr(x, s, depth + 1)));
+        return best ?? [{ v: varName(n.text) }];
+      }
+      case "await_expression": return this.evalStr(n.namedChildren[0], s, depth + 1);
+      case "new_expression": {
+        // new URL('/api/x', base)
+        const a = n.childForFieldName("arguments")?.namedChildren ?? [];
+        if (n.childForFieldName("constructor")?.text === "URL" && a[0]) return [...(a[1] ? this.evalStr(a[1], s, depth + 1) : []), ...this.evalStr(a[0], s, depth + 1)];
         return [{ v: varName(n.text) }];
       }
       case "number": return [{ lit: n.text }];
       default: return [{ v: varName(n.text) }];
     }
+  }
+
+  /** ['/api', id].join('/') and parts.map((p) => `/${p}`).join('') when the array is written out. */
+  private evalJoin(n: SyntaxNode, s: Scope, depth: number): Part[] | undefined {
+    const f = n.childForFieldName("function");
+    if (f?.type !== "member_expression" || f.childForFieldName("property")?.text !== "join") return;
+    const sepNode = n.childForFieldName("arguments")?.namedChildren[0];
+    if (sepNode && sepNode.type !== "string") return;
+    const sep = sepNode ? unquoteJs(sepNode.text) : ",";
+    let list = unwrap(f.childForFieldName("object")!), each: SyntaxNode | undefined;
+    for (let hops = 0; list.type === "call_expression" && hops < 3; hops++) {
+      const g = list.childForFieldName("function");
+      const how = g?.type === "member_expression" ? g.childForFieldName("property")!.text : "";
+      const arg = list.childForFieldName("arguments")?.namedChildren[0];
+      if (how === "map" && arg && !each && fnNode(arg)) each = fnNode(arg);
+      else if (how !== "filter") return;
+      list = unwrap(g!.childForFieldName("object")!);
+    }
+    let scope = s;
+    if (list.type === "identifier") {
+      const v = this.valueOf(list, s);
+      if (!v || v === "missing" || v === "param") return v === "param" ? [{ v: list.text, param: true }] : undefined;
+      list = unwrap(v.node); scope = v.scope;
+    }
+    if (list.type !== "array" || list.namedChildren.some((c) => c.type === "spread_element")) return;
+    const out: Part[] = [];
+    list.namedChildren.forEach((item, i) => {
+      if (i && sep) out.push({ lit: sep });
+      const ret = each && returned(each)[0];
+      const name = each && readParam(each.childForFieldName("parameter") ?? each.childForFieldName("parameters")?.namedChildren[0] ?? each).pattern?.text;
+      if (ret && name) out.push(...this.evalStr(ret, { ...s, bind: new Map([...(s.bind ?? []), [name, { node: item, scope }]]) }, depth + 1));
+      else out.push(...this.evalStr(item, scope, depth + 1));
+    });
+    return out.length ? out : [{ lit: "" }];
   }
 
   private evalMember(n: SyntaxNode, s: Scope, depth: number): Part[] {
@@ -497,11 +926,12 @@ class Indexer {
     }
     // environment.X (Angular) or any imported/top-level object literal constant
     if (obj.type === "identifier") {
-      const objVal = this.resolveValue(obj.text, s);
-      if (objVal?.node.type === "object") {
+      const from = this.valueOf(obj, s);
+      const objVal = from && from !== "missing" && from !== "param" ? this.objectOf(from.node, from.scope, 0) : undefined;
+      if (objVal) {
         const v = objProp(objVal.node, prop);
         if (v) {
-          const parts = this.evalStr(v, { ctx: objVal.ctx }, depth + 1);
+          const parts = this.evalStr(v, objVal.scope, depth + 1);
           if (parts.every((p) => "lit" in p)) this.usedEnv[`${obj.text}.${prop}`] = parts.map((p) => (p as { lit: string }).lit).join("");
           return parts;
         }
@@ -510,24 +940,35 @@ class Indexer {
     return [{ v: varName(n.text) }];
   }
 
-  private evalIdent(name: string, s: Scope, depth: number): Part[] {
-    if (s.fn && isParam(s.fn, name)) return [{ v: name }];
-    const local = this.lookupLocal(name, s);
-    if (local) return this.evalStr(local, { ...s }, depth + 1);
-    const res = this.resolveValue(name, s);
-    if (res) return this.evalStr(res.node, { ctx: res.ctx }, depth + 1);
-    return [{ v: name }];
+  private evalIdent(n: SyntaxNode, s: Scope, depth: number): Part[] {
+    const v = this.valueOf(n, s);
+    if (v === "param") return [{ v: n.text, param: true }];
+    if (!v || v === "missing") return [{ v: n.text }];
+    return this.evalStr(v.node, v.scope, depth + 1);
   }
 
   /** Last `const/let name = value` in the enclosing function before the call. */
   private lookupLocal(name: string, s: Scope): SyntaxNode | undefined {
-    if (!s.fn) return;
-    let found: SyntaxNode | undefined;
+    return this.locals(s).get(name)?.filter((n) => s.at === undefined || n.startIndex <= s.at).at(-1);
+  }
+
+  /** Everything declared inside s.fn: "x" -> values, "{x}" -> declarators that destructure x. */
+  private locals(s: Scope): Map<string, SyntaxNode[]> {
+    if (!s.fn) return NO_LOCALS;
+    const key = fnKey(s.ctx, s.fn);
+    let out = this.localCache.get(key);
+    if (out) return out;
+    out = new Map();
+    const add = (k: string, n: SyntaxNode) => { const l = out!.get(k); if (l) l.push(n); else out!.set(k, [n]); };
     for (const n of walk(s.fn)) {
-      if (n.type !== "variable_declarator" || (s.at !== undefined && n.startIndex > s.at)) continue;
-      if (n.childForFieldName("name")?.text === name) found = n.childForFieldName("value") ?? undefined;
+      if (n.type === "variable_declarator") {
+        const name = n.childForFieldName("name"), v = n.childForFieldName("value");
+        if (name?.type === "identifier" && v) add(name.text, v);
+        else if (name?.type === "object_pattern") for (const [, local] of patternKeys(name)) add(`{${local}}`, n);
+      } else if (n.type === "function_declaration" && n.startIndex !== s.fn.startIndex) add(n.childForFieldName("name")!.text, n);
     }
-    return found;
+    this.localCache.set(key, out);
+    return out;
   }
 
   /** Top-level constant in this file, or an imported one. */
@@ -543,7 +984,18 @@ class Indexer {
     if (!imp || depth > 5) return;
     const target = this.files.get(imp.from);
     if (!target) return;
-    const exportedLocal = target.exports.get(imp.imported) ?? (imp.imported === "default" ? undefined : imp.imported);
+    return this.exportOf(target, imp.imported, depth);
+  }
+
+  private exportOf(target: FileCtx, name: string, depth = 0): { node?: SyntaxNode; ctx: FileCtx; name: string } | undefined {
+    if (depth > 6) return;
+    const known = target.exports.get(name);
+    if (!known) for (const f of target.stars) {
+      const t = this.files.get(f);
+      const hit = t && name !== "default" && (t.exports.has(name) || t.stars.length) ? this.exportOf(t, name, depth + 1) : undefined;
+      if (hit?.node) return hit;
+    }
+    const exportedLocal = known ?? (name === "default" ? undefined : name);
     if (!exportedLocal) return;
     const node = target.topLevel.get(exportedLocal);
     if (node) return { node, ctx: target, name: exportedLocal };
@@ -636,10 +1088,72 @@ function objProp(obj: SyntaxNode, key: string): SyntaxNode | undefined {
   return;
 }
 
-function methodFromObj(obj: SyntaxNode): HttpMethod | "UNKNOWN" {
-  const m = objProp(obj, "method");
-  if (!m) return obj.namedChildren.some((c) => c.type === "spread_element") ? "UNKNOWN" : "GET";
-  return m.type === "string" ? (unquoteJs(m.text).toUpperCase() as HttpMethod) : "UNKNOWN";
+const hasSpread = (obj: SyntaxNode) => obj.namedChildren.some((c) => c.type === "spread_element");
+const NO_LOCALS = new Map<string, SyntaxNode[]>();
+const FN = new Set(["function_declaration", "arrow_function", "function_expression", "function", "method_definition", "generator_function_declaration", "generator_function"]);
+const fnKey = (ctx: FileCtx, fn: SyntaxNode) => `${ctx.file}@${fn.startIndex}`;
+
+function enclosingFn(n: SyntaxNode): SyntaxNode | undefined {
+  for (let p = n.parent; p; p = p.parent) if (FN.has(p.type)) return p;
+  return;
+}
+
+/** (x as T), x!, await x -> x */
+function unwrap(n: SyntaxNode): SyntaxNode {
+  while (["as_expression", "satisfies_expression", "non_null_expression", "parenthesized_expression", "await_expression"].includes(n.type) && n.namedChildren[0]) n = n.namedChildren[0];
+  return n;
+}
+
+/** `x`, `x = 1`, `x: T = 1`, `{ a, b = 2 }: Opts = {}` */
+function readParam(p: SyntaxNode): { pattern?: SyntaxNode; dflt?: SyntaxNode } {
+  if (p.type === "assignment_pattern") return { pattern: p.childForFieldName("left") ?? undefined, dflt: p.childForFieldName("right") ?? undefined };
+  if (p.type === "required_parameter" || p.type === "optional_parameter") return { pattern: p.childForFieldName("pattern") ?? undefined, dflt: p.childForFieldName("value") ?? undefined };
+  return { pattern: p };
+}
+
+/** { a, b: c, d = 1 } -> [key, local name, default] */
+function patternKeys(pattern: SyntaxNode): [string, string, SyntaxNode?][] {
+  const out: [string, string, SyntaxNode?][] = [];
+  if (pattern.type !== "object_pattern") return out;
+  for (const c of pattern.namedChildren) {
+    if (c.type === "shorthand_property_identifier_pattern") out.push([c.text, c.text]);
+    if (c.type === "object_assignment_pattern") { const l = c.childForFieldName("left")!.text; out.push([l, l, c.childForFieldName("right") ?? undefined]); }
+    if (c.type === "pair_pattern") {
+      const v = c.childForFieldName("value")!;
+      const key = unquoteJs(c.childForFieldName("key")!.text);
+      if (v.type === "identifier") out.push([key, v.text]);
+      if (v.type === "assignment_pattern") out.push([key, v.childForFieldName("left")!.text, v.childForFieldName("right") ?? undefined]);
+    }
+  }
+  return out;
+}
+
+/** The expressions a function returns (not those of functions inside it). */
+function returned(fn: SyntaxNode): SyntaxNode[] {
+  const body = fn.childForFieldName("body");
+  if (!body) return [];
+  if (body.type !== "statement_block") return [unwrap(body)];
+  const out: SyntaxNode[] = [];
+  const stack = [...body.namedChildren].reverse();
+  while (stack.length) {
+    const n = stack.pop()!;
+    if (n.type === "return_statement") { if (n.namedChildren[0]) out.push(unwrap(n.namedChildren[0])); continue; }
+    if (FN.has(n.type) || n.type === "class_declaration") continue;
+    if (/statement|clause|block|case|default/.test(n.type)) stack.push(...[...n.namedChildren].reverse());
+  }
+  return out;
+}
+
+/** Of several possible texts, the one with the most written-out path (query strings don't count). */
+function pickText(options: Part[][]): Part[] | undefined {
+  let best: Part[] | undefined, top = 0;
+  for (const o of options) {
+    let text = "";
+    for (const p of o) { if ("lit" in p) text += p.lit; if (text.includes("?")) break; }
+    const score = text.split("?")[0].replace(/\//g, "").length + (o.some((p) => "v" in p && p.param) ? 0.5 : 0);
+    if (score > top) { top = score; best = o; }
+  }
+  return best ?? options.find((o) => o.some((p) => "v" in p && p.param)) ?? options.find((o) => !o.length || ("lit" in o[0] && /^(\?|$)/.test(o[0].lit)));
 }
 
 function unquoteJs(t: string): string { return t.replace(/^["'`]|["'`]$/g, ""); }
@@ -661,5 +1175,5 @@ function renderParts(parts: Part[]): { url: string; unresolved: string[] } {
       if (i === 0) unresolved.push(p.v);
     }
   });
-  return { url: url.replace(/([^:])\/{2,}/g, "$1/"), unresolved };
+  return { url: url.replace(/^\/{2,}(?=\w)/, "/").replace(/([^:])\/{2,}/g, "$1/"), unresolved };
 }

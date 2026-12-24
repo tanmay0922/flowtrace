@@ -153,16 +153,18 @@ export class Flowtrace implements vscode.Disposable {
     if (!ix) return "not indexed";
     const parts: string[] = [];
     if (ix.be) parts.push(`${ix.be.endpoints.filter((e) => e.source !== "library").length} endpoints (${ix.be.framework})`);
-    if (ix.fe && ix.be) parts.push(`${ix.links.filter((l) => l.status === "matched").length}/${ix.links.length} calls matched`);
+    if (ix.fe && ix.be) parts.push(`${ix.links.filter((l) => l.status === "matched").length}/${ix.links.length} calls matched`, ...(ix.links.some((l) => l.unsure) ? [`${ix.links.filter((l) => l.unsure).length} not checked`] : []));
     else if (ix.fe) parts.push(`${ix.fe.apiCalls.length} frontend calls (no backend found — set flowtrace.backendPath)`);
-    parts.push(ix.model.problems.length ? `${ix.model.problems.length} problem(s)` : "no problems");
+    parts.push(ix.model.problems.length ? `${ix.model.problems.length} problem(s)` : ix.be ? "no problems" : "nothing checked");
     return parts.join(" · ");
   }
 
   private updateStatus() {
     const p = this.index?.model.problems.length ?? 0;
     const ix = this.index!;
-    this.status.text = p ? `$(warning) flowtrace: ${p}` : ix.fe && ix.be ? `$(pass) flowtrace: ${ix.links.length}/${ix.links.length}` : "$(type-hierarchy) flowtrace";
+    // third-party and run-time-only URLs weren't checked, so they don't count as fine
+    const checked = ix.links.filter((l) => l.status === "matched").length;
+    this.status.text = p ? `$(warning) flowtrace: ${p}` : checked ? `$(pass) flowtrace: ${checked}/${ix.links.length}` : "$(type-hierarchy) flowtrace";
     this.status.tooltip = `flowtrace — ${this.summary()}\nClick to open the diagrams`;
   }
 

@@ -57,8 +57,11 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
   for (const l of links) {
     if (l.status === "ambiguous" && be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")})`;
     if (l.status !== "unmatched") continue;
-    if (isExternal(l.call.url, own)) l.unsure = "looks like a third-party URL";
+    if (l.call.asset) l.unsure = "a file in public/";
+    else if (l.call.wrapper) l.unsure = "written inside a wrapper; none of its callers passes a readable URL";
+    else if (isExternal(l.call.url, own)) l.unsure = "looks like a third-party URL";
     else if (be.framework === "next" && /^https?:\/\/[^/]*\{/.test(l.call.url)) l.unsure = "the host is only known at run time";
+    else if (/\w(\{[^{}]*\}){2,}(\?|$)/.test(l.call.url)) l.unsure = "the end of the path is only known at run time";
     else if (runtimeSegment(l.call, be)) l.unsure = "part of the path is only known at run time";
     else if (be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")}), so this may go to another server`;
   }
@@ -78,7 +81,8 @@ function runtimeSegment(call: ApiCall, be: FlowGraph): boolean {
     if (call.method !== "UNKNOWN" && e.method !== call.method && e.method !== "ANY") return false;
     const r = e.path.split("/").filter(Boolean);
     if (r.length !== segs.length) return false;
-    const standsForWord = (x: string, i: number) => segs[i] === "*" && !/^\{.+\}$/.test(x) && !/(id|slug|key|token|name)\}?$/i.test(names[i]);
+    const partly = (x: string, i: number) => segs[i] !== "*" && /\{[^{}]*\}/.test(segs[i]) && !x.startsWith("{") && new RegExp(`^${segs[i].split(/\{[^{}]*\}/).map((t) => t.replace(/[^\w-]/g, "\\$&")).join("[\\w-]+")}$`).test(x); // `${type}s`
+    const standsForWord = (x: string, i: number) => partly(x, i) || segs[i] === "*" && !/^\{.+\}$/.test(x) && !/(id|slug|key|token|name)\}?$/i.test(names[i]);
     return r.some(standsForWord) && r.every((x, i) => /^\{.+\}$/.test(x) || x === segs[i] || standsForWord(x, i));
   });
 }

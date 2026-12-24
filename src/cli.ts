@@ -177,7 +177,7 @@ program
       for (const w of wiring) console.log(`  ✗ wiring: ${w}`);
       for (const l of drift) console.log(`  ✗ ${l.call.method} ${l.call.url}  (${l.call.loc.file}:${l.call.loc.line})\n      ${l.note ?? `ambiguous: ${l.alternatives?.join(" | ")}`}`);
       for (const w of unread) console.log(`  ✗ ${w}`);
-      if (skipped.length) console.log(`  ? ${skipped.length} call${skipped.length > 1 ? "s" : ""} not checked (third-party or unknown base URL): ${[...new Set(skipped.map((l) => l.call.url))].slice(0, 3).join(", ")}${skipped.length > 3 ? ", …" : ""}`);
+      if (skipped.length) console.log(`  ? ${skipped.length} call${skipped.length > 1 ? "s" : ""} not checked (third-party, static files, or a URL only known at run time): ${[...new Set(skipped.map((l) => l.call.url))].slice(0, 3).join(", ")}${skipped.length > 3 ? ", …" : ""}`);
       if (empty) console.log(`  ✗ nothing was checked: ${empty}`);
       else console.log(ok ? "  ✓ no problems" : `  ${wiring.length + drift.length + unread.length} problem(s)`);
     }
