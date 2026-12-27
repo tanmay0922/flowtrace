@@ -17,7 +17,7 @@ import { readPathAliases } from "./frontend.js";
 import { nextRouteFile, type NextRoute } from "./next-routes.js";
 
 const METHODS: HttpMethod[] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
-const SKIP = /(^|\/)(node_modules|public|coverage|__tests__|__mocks__|e2e|cypress)\//;
+const SKIP = /^((?!app\/|pages\/)[^/]+\/)*public\/|(^|\/)(node_modules|coverage|__tests__|__mocks__|e2e|cypress)\//;
 type Before = NonNullable<Endpoint["before"]>;
 
 export const indexNextBackend = (rootDir: string): Promise<FlowGraph> => withTrees(async () => {

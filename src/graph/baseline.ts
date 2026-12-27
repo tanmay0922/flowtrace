@@ -10,6 +10,8 @@ import path from "node:path";
 
 export interface Baseline {
   dir: string;
+  /** The full commit id. */
+  sha: string;
   /** Short commit id the copy was taken from. */
   commit: string;
   /** Files that differ from that commit, relative to the folder. Empty = nothing to verify. */
@@ -55,7 +57,7 @@ export async function checkoutBaseline(root: string, ref = "HEAD"): Promise<Base
     await copyIgnoredEnv(abs, dir);
     const names = await git(abs, ["diff", "--name-only", "--relative", "-z", commit, "--", "."]) + await git(abs, ["ls-files", "--others", "--exclude-standard", "-z", "--", "."]);
     const changed = [...new Set(names.split("\0"))].filter((f) => f && !/(^|\/)\.flowtrace\//.test(f));
-    return { dir, commit: commit.slice(0, 7), changed, dispose };
+    return { dir, sha: commit, commit: commit.slice(0, 7), changed, dispose };
   } catch (e) { await dispose(); throw e; }
 }
 

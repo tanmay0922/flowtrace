@@ -147,7 +147,9 @@ class DjangoIndexer {
     const dotted = rel.replace(/\.py$/, "").replace(/\/__init__$/, "").split("/").join(".");
     const m: PyMod = { file, dotted, app: dotted.split(".")[0], root, imports: new Map(), classes: new Map(), functions: new Map(), assigns: new Map() };
 
-    for (const st of root.namedChildren) {
+    // `if settings.DEBUG:` / try: at the top level define names too; assume they apply
+    const statements = (n: SyntaxNode): SyntaxNode[] => n.namedChildren.flatMap((st) => (/^(if_statement|elif_clause|else_clause|try_statement|except_clause|finally_clause|with_statement|block)$/.test(st.type) ? statements(st) : [st]));
+    for (const st of statements(root)) {
       const def = st.type === "decorated_definition" ? st.childForFieldName("definition")! : st;
       if (def.type === "class_definition") m.classes.set(def.childForFieldName("name")!.text, st);
       if (def.type === "function_definition") m.functions.set(def.childForFieldName("name")!.text, st);
@@ -168,7 +170,9 @@ class DjangoIndexer {
         if (a?.type === "assignment" || a?.type === "augmented_assignment") {
           const left = a.childForFieldName("left")!.text;
           const right = a.childForFieldName("right");
-          if (right) m.assigns.set(left, [...(a.type === "assignment" ? [] : m.assigns.get(left) ?? []), right]);
+          // += adds; so does `urlpatterns = [debug] + urlpatterns`, and an assignment inside an `if` may not happen at all
+          const adds = a.type !== "assignment" || st.parent?.type === "block" || (left === "urlpatterns" && /\burlpatterns\b/.test(right?.text ?? ""));
+          if (right) m.assigns.set(left, [...(adds ? m.assigns.get(left) ?? [] : []), right]);
         }
       }
     }
@@ -261,9 +265,34 @@ class DjangoIndexer {
     for (const rhs of m.assigns.get("urlpatterns") ?? []) this.walkPatterns(m, rhs, prefix, perms, seen);
   }
 
-  private walkPatterns(m: PyMod, node: SyntaxNode, prefix: string, perms: string[], seen: Set<string>) {
+  private walkPatterns(m: PyMod, node: SyntaxNode, prefix: string, perms: string[], seen: Set<string>): void {
     // urlpatterns = [...] / += router.urls / += [...] / static(...)
-    if (node.type === "list" || node.type === "tuple") { for (const el of node.namedChildren) this.walkPattern(m, el, prefix, perms, seen); return; }
+    if (node.type === "list" || node.type === "tuple") {
+      for (const el of node.namedChildren) {
+        if (el.type === "list_splat") this.walkPatterns(m, el.namedChildren[0], prefix, perms, seen); // [*user_urls, …]
+        else this.walkPattern(m, el, prefix, perms, seen);
+      }
+      return;
+    }
+    // user_urls, users.api.user_urls: a list defined here or in another module
+    if (node.type === "identifier" || (node.type === "attribute" && node.childForFieldName("attribute")!.text !== "urls")) {
+      const hit = this.listNamed(m, node.text);
+      const key = hit && `${hit.mod.dotted}:${hit.name}`;
+      if (!hit || seen.has(key!)) return;
+      if (hit.name === "urlpatterns") this.includedUrlconfs.add(hit.mod.dotted);
+      for (const r of hit.mod.assigns.get(hit.name)!) this.walkPatterns(hit.mod, r, prefix, perms, new Set(seen).add(key!));
+      return;
+    }
+    if (node.type === "call") {
+      // format_suffix_patterns(urlpatterns), or a helper in this repo that returns a list
+      const f = node.childForFieldName("function")!.text;
+      const arg = node.childForFieldName("arguments")!.namedChildren[0];
+      if (/(^|\.)(format_suffix_patterns|i18n_patterns)$/.test(f)) { for (const a of node.childForFieldName("arguments")!.namedChildren) if (a.type !== "keyword_argument") this.walkPatterns(m, a, prefix, perms, seen); return; }
+      if (/(^|\.)(list|tuple|sorted)$/.test(f) && arg) return this.walkPatterns(m, arg, prefix, perms, seen);
+      const made = this.returnedBy(m, f, seen);
+      if (made) this.walkPatterns(made.mod, made.node, prefix, perms, made.seen);
+      return;
+    }
     if (node.type === "binary_operator") { for (const c of node.namedChildren) this.walkPatterns(m, c, prefix, perms, seen); return; }
     if (node.type === "attribute" && node.childForFieldName("attribute")?.text === "urls") {
       const routerVar = node.childForFieldName("object")!.text;
@@ -271,11 +300,48 @@ class DjangoIndexer {
     }
   }
 
-  private walkPattern(m: PyMod, call: SyntaxNode, prefix: string, perms: string[], seen: Set<string>) {
+  /** A module-level list, following imports: `user_urls`, `users.api.user_urls`. */
+  private listNamed(m: PyMod, ref: string, depth = 0): { mod: PyMod; name: string } | undefined {
+    if (depth > 5) return;
+    const parts = ref.split("."), name = parts.pop()!;
+    if (!parts.length) {
+      if (m.assigns.has(name)) return { mod: m, name };
+      const imp = m.imports.get(name);
+      const t = imp?.name && this.mods.get(imp.module);
+      return t ? this.listNamed(t, imp!.name!, depth + 1) : undefined;
+    }
+    const t = this.moduleNamed(m, parts);
+    return t && this.listNamed(t, name, depth + 1);
+  }
+
+  /** `import users.api` binds only "users", yet the code goes on to say users.api.x */
+  private moduleNamed(m: PyMod, parts: string[]): PyMod | undefined {
+    const imp = m.imports.get(parts[0]);
+    if (!imp) return;
+    const head = imp.name ? `${imp.module}.${imp.name}` : imp.module;
+    return this.mods.get([head, ...parts.slice(1)].join("."));
+  }
+
+  /** What a small helper such as meta_path(Model) returns. */
+  private returnedBy(m: PyMod, f: string, seen: Set<string>): { mod: PyMod; node: SyntaxNode; seen: Set<string> } | undefined {
+    const fn = this.resolveFunction(m, f);
+    const key = fn && `${fn.mod.dotted}()${fn.name}`;
+    if (!fn || seen.has(key!)) return;
+    const def = fn.node.type === "decorated_definition" ? fn.node.childForFieldName("definition")! : fn.node;
+    for (const st of def.childForFieldName("body")?.namedChildren ?? []) if (st.type === "return_statement" && st.namedChildren[0]) return { mod: fn.mod, node: st.namedChildren[0], seen: new Set(seen).add(key!) };
+    return;
+  }
+
+  private walkPattern(m: PyMod, call: SyntaxNode, prefix: string, perms: string[], seen: Set<string>): void {
     if (call.type !== "call") return;
     const fname = call.childForFieldName("function")!.text;
     const args = call.childForFieldName("arguments")!.namedChildren.filter((a) => a.type !== "keyword_argument" && a.type !== "comment");
-    if (!/^(path|re_path|url)$/.test(fname) || args.length < 2) return;
+    if (!/^(path|re_path|url)$/.test(fname)) {
+      const made = this.returnedBy(m, fname, seen);
+      if (made) made.node.type === "call" ? this.walkPattern(made.mod, made.node, prefix, perms, made.seen) : this.walkPatterns(made.mod, made.node, prefix, perms, made.seen);
+      return;
+    }
+    if (args.length < 2) return;
     const route = fname === "path" ? str(args[0]) ?? "" : regexToPath(str(args[0]) ?? "");
     const full = joinUrl(prefix, route);
     const view = args[1];
@@ -292,14 +358,27 @@ class DjangoIndexer {
       }
       if (inc.type === "list") return this.walkPatterns(m, inc, full, perms, seen);
       if (inc.type === "tuple") return this.walkPatterns(m, inc.namedChildren[0], full, perms, seen);
-      if (inc.type === "identifier") { for (const r of m.assigns.get(inc.text) ?? []) this.walkPatterns(m, r, full, perms, seen); return; }
+      if (inc.type === "identifier" || inc.type === "attribute") {
+        if (this.listNamed(m, inc.text)) return this.walkPatterns(m, inc, full, perms, seen);
+        // include(users.urls) / include(user_urls) where it is a module
+        const mod = this.moduleNamed(m, inc.text.split("."));
+        if (mod) return this.walkUrlconf(mod.dotted, full, perms, seen);
+        this.warnings.push(`include(${inc.text}) under /${full}: not found in this repo, so its routes are not listed`);
+        return;
+      }
+      if (inc.type === "call") return this.walkPatterns(m, inc, full, perms, seen);
       return;
     }
     if (view.type === "attribute" && view.text === "admin.site.urls") return;
     this.addViewRoutes(m, view, full);
   }
 
-  private walkRouter(m: PyMod, routerVar: string, prefix: string) {
+  private walkRouter(m: PyMod, routerVar: string, prefix: string, depth = 0): void {
+    if (!m.assigns.has(routerVar) && depth < 5) {
+      // from .routers import router
+      const at = this.listNamed(m, routerVar);
+      if (at && at.mod !== m) return this.walkRouter(at.mod, at.name, prefix, depth + 1);
+    }
     for (const n of walk(m.root)) {
       if (n.type !== "call" || n.childForFieldName("function")?.text !== `${routerVar}.register`) continue;
       const args = n.childForFieldName("arguments")!.namedChildren;
@@ -561,7 +640,7 @@ class DjangoIndexer {
 
   /* ---------------- resolution helpers ---------------- */
 
-  private resolveClass(m: PyMod, ref: string): { mod: PyMod; name: string; node: SyntaxNode } | undefined {
+  private resolveClass(m: PyMod, ref: string, depth = 0): { mod: PyMod; name: string; node: SyntaxNode } | undefined {
     const parts = ref.split(".");
     if (parts.length === 1) {
       const local = m.classes.get(ref);
@@ -570,31 +649,24 @@ class DjangoIndexer {
       const t = imp && this.mods.get(imp.module);
       const name = imp?.name ?? ref;
       if (t?.classes.has(name)) return { mod: t, name, node: t.classes.get(name)! };
-      return;
+      return t && t !== m && depth < 5 ? this.resolveClass(t, name, depth + 1) : undefined; // re-exported by a package's __init__.py
     }
     // views.JobViewSet  (from . import views)
-    const imp = m.imports.get(parts[0]);
-    const modName = imp ? (imp.name ? `${imp.module}.${imp.name}` : imp.module) : undefined;
-    const t = modName ? this.mods.get(modName) : undefined;
-    const name = parts.at(-1)!;
-    if (t?.classes.has(name)) return { mod: t, name, node: t.classes.get(name)! };
-    return;
+    const t = this.moduleNamed(m, parts.slice(0, -1));
+    return t && depth < 5 ? this.resolveClass(t, parts.at(-1)!, depth + 1) : undefined;
   }
 
-  private resolveFunction(m: PyMod, ref: string): { mod: PyMod; name: string; node: SyntaxNode } | undefined {
+  private resolveFunction(m: PyMod, ref: string, depth = 0): { mod: PyMod; name: string; node: SyntaxNode } | undefined {
     const parts = ref.split(".");
     if (parts.length === 1) {
       if (m.functions.has(ref)) return { mod: m, name: ref, node: m.functions.get(ref)! };
       const imp = m.imports.get(ref);
       const t = imp && this.mods.get(imp.module);
       if (t && imp?.name && t.functions.has(imp.name)) return { mod: t, name: imp.name, node: t.functions.get(imp.name)! };
-      return;
+      return t && imp?.name && t !== m && depth < 5 ? this.resolveFunction(t, imp.name, depth + 1) : undefined;
     }
-    const imp = m.imports.get(parts[0]);
-    const t = imp ? this.mods.get(imp.name ? `${imp.module}.${imp.name}` : imp.module) : undefined;
-    const name = parts.at(-1)!;
-    if (t?.functions.has(name)) return { mod: t, name, node: t.functions.get(name)! };
-    return;
+    const t = this.moduleNamed(m, parts.slice(0, -1));
+    return t && depth < 5 ? this.resolveFunction(t, parts.at(-1)!, depth + 1) : undefined;
   }
 
   private findMethod(clsNode: SyntaxNode, name: string): SyntaxNode | undefined {

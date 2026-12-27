@@ -56,11 +56,11 @@ Implemented (M1–M3):
 | Tool | Input | Returns |
 |------|-------|---------|
 | `index_backend` | `backend` | counts + warnings |
-| `list_endpoints` | `backend`, `filter?` | `METHOD path → Handler.method : ResponseType` |
+| `list_endpoints` | `backend`, `filter?`, `limit?`, `offset?` | `METHOD path → Handler.method : ResponseType` |
 | `find_endpoint` | `backend`, `url`, `method?` | scored matches for a frontend-style URL |
 | `trace_endpoint` | `backend`, `url`, `method?`, `format?` | text walkthrough + Mermaid sequence diagram |
 | `index_frontend` | `frontend` | call count, components, resolved base URLs |
-| `list_api_calls` | `frontend`, `backend`, `only_problems?` | each FE call → endpoint → handler; unmatched; unused endpoints |
+| `list_api_calls` | `frontend`, `backend`, `only_problems?`, `filter?`, `limit?`, `offset?`, `show_unused?` | each FE call → endpoint → handler; unmatched; unused endpoints |
 | `trace_flow` | `frontend`, `backend`, `start`, `format?` | full FE → BE → DB round trip |
 
 Planned:

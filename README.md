@@ -84,6 +84,7 @@ One self-contained page you can open or share:
 
 - **App map:** every screen → the endpoints it calls → the tables they read (dotted) and write (thick). Frontend calls with
   no backend route and routes that exist but aren't wired up show in red; endpoints no screen calls are greyed out.
+- **Big projects:** an overview of areas (`billing`, `users`, …), then one map per area, so a 900-endpoint app still opens in about a second.
 - **Screens:** a sequence diagram per component, through middleware and services, down to the database.
 - **Endpoints:** a sequence diagram per route, with its tables and the screens that call it.
 - **Problems:** the same list `flowtrace check` fails on.
@@ -218,6 +219,9 @@ It checks routes and HTTP methods. It does not check request or response field n
 
 Other tools: `trace_flow` (how does this screen get its data?), `list_api_calls`, `trace_endpoint`, `list_endpoints`,
 `find_endpoint`, `render_diagram`, `index_backend`, `index_frontend`.
+
+Replies are kept small so they don't eat your context: lists come 50 rows at a time with a `filter`, traces are text unless you ask
+for a diagram, and `render_diagram` returns the page's path (pass `area` to get one map's Mermaid source).
 
 ## Develop
 

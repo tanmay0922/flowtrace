@@ -11,7 +11,8 @@ import type { FrontendIndex } from "../indexers/frontend.js";
 import type { Trace } from "../trace/backend.js";
 import { traceEndpoint } from "../trace/backend.js";
 import type { Flow, CallLink } from "../trace/flow.js";
-import { isDrift, linkCalls, traceFlow, unusedEndpoints } from "../trace/flow.js";
+import { buildAppMap, type AreaDiagram } from "./map.js";
+import { flowContext, isDrift, linkCalls, traceFlow, unusedEndpoints } from "../trace/flow.js";
 
 /** Escape text for Mermaid labels/messages (# and ; are syntax; quotes break node labels). */
 export function mtext(s: string): string {
@@ -28,8 +29,12 @@ class Seq {
     if (!this.alias.has(name)) this.alias.set(name, `P${this.alias.size}`);
     return this.alias.get(name)!;
   }
+  get length() { return this.body.length; }
+  /** Drop what doesn't fit and say so. */
+  cut(max: number) { const n = this.body.length - max; if (n > 0) { this.body.length = max; this.note([...this.alias.keys()][0], `${n} more steps not drawn`); } }
   msg(from: string, to: string, text: string, reply = false) { this.body.push(`  ${this.p(from)}${reply ? "-->>" : "->>"}${this.p(to)}: ${mtext(text)}`); }
   note(over: string, text: string) { this.body.push(`  Note over ${this.p(over)}: ${mtext(text)}`); }
+  noteFirst(text: string) { const first = this.alias.values().next().value; if (first) this.body.unshift(`  Note over ${first}: ${mtext(text)}`); }
   render(): string {
     const head = ["sequenceDiagram", "  autonumber"];
     // Database always on the far right
@@ -48,7 +53,7 @@ const meth = (s: Trace["steps"][number]) => s.node.name.split(".").pop()!;
  * Depth-0 steps run one after another (middleware / interceptors, then the handler);
  * deeper steps are calls made by their parent. Table access is drawn as arrows to "Database".
  */
-function drawTrace(seq: Seq, caller: string, t: Trace) {
+function drawTrace(seq: Seq, caller: string, t: Trace, depth = Infinity) {
   const e = t.endpoint;
   const top = t.steps.filter((s) => s.depth === 0);
   if (!top.length) {
@@ -60,6 +65,7 @@ function drawTrace(seq: Seq, caller: string, t: Trace) {
   let prev = caller;
   const tablesDrawn = new Set<string>();
   t.steps.forEach((s, i) => {
+    if (s.depth > depth) return; // its tables are still drawn below, from the handler
     if (s.depth === 0) {
       const first = prev === caller;
       seq.msg(prev, cls(s), first ? `${e.method} ${e.path}` : `next() → ${meth(s)}()`);
@@ -85,13 +91,32 @@ function drawTrace(seq: Seq, caller: string, t: Trace) {
   seq.msg(handler, caller, ret?.node.name ?? "response", true);
 }
 
-export function endpointSequence(t: Trace): string {
-  const seq = new Seq(["Client"]);
-  drawTrace(seq, "Client", t);
-  return seq.render();
+/** Past this many arrows a sequence diagram takes seconds to draw and metres to scroll. */
+const MAX_ARROWS = 120;
+
+/** The full sequence if it is a sensible size, else the same one without the deepest calls. */
+function drawable(draw: (depth: number) => Seq): string {
+  for (const depth of [Infinity, 3, 2, 1, 0]) {
+    const seq = draw(depth);
+    if (seq.length > MAX_ARROWS && depth) continue;
+    if (depth !== Infinity) seq.noteFirst(depth ? `Large flow: calls more than ${depth} deep are left out` : "Large flow: only handlers and tables are drawn");
+    seq.cut(MAX_ARROWS + 1);
+    return seq.render();
+  }
+  return "";
 }
 
-export function flowSequence(flow: Flow): string {
+export function endpointSequence(t: Trace): string {
+  return drawable((depth) => {
+    const seq = new Seq(["Client"]);
+    drawTrace(seq, "Client", t, depth);
+    return seq;
+  });
+}
+
+export function flowSequence(flow: Flow): string { return drawable((depth) => drawFlow(flow, depth)); }
+
+function drawFlow(flow: Flow, depth: number): Seq {
   const label = (u: Flow["nodes"][number]["unit"]) => u.owner ?? u.name;
   const seq = new Seq(flow.nodes[0] ? [label(flow.nodes[0].unit)] : []);
   flow.nodes.forEach((n, i) => {
@@ -100,14 +125,14 @@ export function flowSequence(flow: Flow): string {
     for (const { link, trace } of n.calls) {
       const from = label(n.unit);
       if (!link.endpoint || !trace) {
-        seq.note(from, `✗ ${link.call.method} ${link.call.url} has no backend match: ${link.note ?? ""}`);
+        seq.note(from, link.unsure ? `? ${link.call.method} ${link.call.url} not checked: ${link.unsure}` : `✗ ${link.call.method} ${link.call.url} has no backend match: ${link.note ?? ""}`);
         continue;
       }
-      drawTrace(seq, from, trace);
+      drawTrace(seq, from, trace, depth);
     }
   });
   if (!seq.body.length) seq.note(flow.start, "no HTTP calls reachable from here");
-  return seq.render();
+  return seq;
 }
 
 /* ------------------------------------------------------------------ */
@@ -130,7 +155,12 @@ export interface DiagramModel {
   generatedAt: string;
   backend?: { framework: string; endpoints: number; libraryEndpoints: number; tables: number };
   frontend?: { framework: string; calls: number; matched: number; components: number };
+  /** The whole app; for a big project, an overview of `areas`. */
   map: string;
+  /** Big projects only: one map per part of the API. */
+  areas: AreaDiagram[];
+  /** overview node id -> index in `areas` */
+  areaNodes: Record<string, number>;
   screens: ScreenDiagram[];
   endpoints: EndpointDiagram[];
   problems: Problem[];
@@ -148,12 +178,13 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
   const screenCalls = new Map<string, CallLink[]>(); // screen -> links it reaches
   if (fe && be) {
     const seen = new Set<string>();
+    const shared = flowContext(fe, be, links);
     for (const u of fe.units.filter((x) => x.kind === "component").sort((a, b) => a.loc.file.localeCompare(b.loc.file) || a.loc.line - b.loc.line)) {
       const key = u.owner ?? u.name;
       if (seen.has(key)) continue;
       seen.add(key);
       let flow: Flow;
-      try { flow = traceFlow(fe, be, key); } catch { continue; }
+      try { flow = traceFlow(fe, be, key, undefined, shared); } catch { continue; }
       const reached = flow.nodes.flatMap((n) => n.calls.map((c) => c.link));
       if (!reached.length) continue;
       screenCalls.set(key, reached);
@@ -189,17 +220,19 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
     if (/never mounted|never include|doesn't exist|not found in source|handler not resolved|duplicate route/.test(w)) problems.push({ kind: "wiring", title: w.split(/ — |: /)[0], detail: w });
   }
 
-  const map = appMap(be, screenCalls, endpoints);
+  const map = buildAppMap(be, screenCalls, endpoints, screens);
+  const areaNodes = Object.fromEntries(map.areas.map((a, i) => [map.ids.get(`a:${a.name}`)!, i]));
   let locs: Record<string, Loc> | undefined;
   if (opts.withLocations) {
     locs = {};
     const abs = (root: string | undefined, f: string | undefined, line?: number): Loc | undefined =>
       root && f && !f.startsWith("(") ? { file: path.resolve(root, f), line: Math.max(1, line ?? 1) } : undefined;
     const put = (key: string, l: Loc | undefined) => { if (l && !locs![key]) locs![key] = l; };
+    const screenBy = new Map(screens.map((x) => [x.name, x])), endpointBy = new Map(endpoints.map((x) => [x.id, x]));
     for (const [key, nid] of map.ids) {
       const [kind, rest] = [key.slice(0, 1), key.slice(2)];
-      if (kind === "s") { const sc = screens.find((x) => x.name === rest); put(nid, abs(fe?.root, sc?.file, sc?.line)); }
-      if (kind === "e") { const e = endpoints.find((x) => x.id === rest); put(nid, abs(be?.root, e?.file, e?.line)); }
+      if (kind === "s") { const sc = screenBy.get(rest); put(nid, abs(fe?.root, sc?.file, sc?.line)); }
+      if (kind === "e") { const e = endpointBy.get(rest); put(nid, abs(be?.root, e?.file, e?.line)); }
       if (kind === "t") { const t = be?.nodes.find((n) => n.kind === "table" && n.name === rest); put(nid, abs(be?.root, t?.loc?.file, t?.loc?.line)); }
       if (kind === "m") { const l = links.find((x) => !x.endpoint && `${x.call.method} ${x.call.url}` === rest); put(nid, abs(fe?.root, l?.call.loc.file, l?.call.loc.line)); }
       if (kind === "u") put(nid, abs(be?.root, rest, 1));
@@ -221,82 +254,7 @@ export function buildDiagramModel(name: string, fe: FrontendIndex | undefined, b
       tables: be.nodes.filter((n) => n.kind === "table").length,
     } : undefined,
     frontend: fe ? { framework: fe.framework.join(", ") || "js/ts", calls: fe.apiCalls.length, matched: links.filter((l) => l.status === "matched").length, components: screens.length } : undefined,
-    map: map.src,
+    map: map.src, areas: map.areas, areaNodes,
     screens, endpoints, problems,
   };
-}
-
-/** Flowchart: screens → endpoints → tables. Unmatched calls and unreachable routes in red. */
-function appMap(be: FlowGraph | undefined, screenCalls: Map<string, CallLink[]>, endpoints: EndpointDiagram[]): { src: string; ids: Map<string, string> } {
-  const ids = new Map<string, string>();
-  const id = (key: string) => { if (!ids.has(key)) ids.set(key, `n${ids.size}`); return ids.get(key)!; };
-  const L: string[] = ["flowchart LR"];
-  const edges: string[] = [];
-  const hasFe = screenCalls.size > 0;
-
-  if (hasFe) {
-    L.push(`  subgraph FE["Frontend screens"]`, "    direction TB");
-    for (const s of screenCalls.keys()) L.push(`    ${id("s:" + s)}["${mtext(s)}"]:::screen`);
-    L.push("  end");
-  }
-
-  const shown = endpoints.filter((e) => hasFe ? e.calledBy.length || e.unused : true);
-  L.push(`  subgraph API["${mtext(be?.framework ?? "Backend")} endpoints"]`, "    direction TB");
-  for (const e of shown) {
-    L.push(`    ${id("e:" + e.id)}["<b>${mtext(e.id)}</b><br/><small>${mtext(e.handler)}</small>"]:::${e.unused ? "unused" : "endpoint"}`);
-  }
-  // unmatched calls become red "missing" nodes next to the endpoints
-  const missing = new Map<string, string>();
-  for (const [screen, ls] of screenCalls) for (const l of ls) if (!l.endpoint) {
-    const key = `m:${l.call.method} ${l.call.url}`;
-    if (!missing.has(key)) {
-      missing.set(key, id(key));
-      L.push(`    ${id(key)}["✗ ${mtext(l.call.method)} ${mtext(l.call.url.replace(/^https?:\/\/[^/]+/, ""))}<br/><small>no backend route</small>"]:::bad`);
-    }
-    edges.push(`  ${id("s:" + screen)} -.-x ${id(key)}`);
-  }
-  // unreachable routes grouped per file
-  const unreach = new Map<string, { n: number; reason: string; sample: string[] }>();
-  for (const u of be?.unreachable ?? []) {
-    const g = unreach.get(u.where) ?? { n: 0, reason: u.reason, sample: [] };
-    g.n++; if (g.sample.length < 3) g.sample.push(`${u.method} ${u.path}`);
-    unreach.set(u.where, g);
-  }
-  for (const [where, g] of unreach) {
-    L.push(`    ${id("u:" + where)}["⚠ ${mtext(where)}<br/><small>${g.n} route(s) unreachable: ${mtext(g.reason)}</small>"]:::bad`);
-  }
-  L.push("  end");
-
-  const tables = new Set<string>();
-  for (const e of shown) for (const t of e.tables) tables.add(t.replace(/ \(.*\)$/, ""));
-  if (tables.size) {
-    L.push(`  subgraph DB["Tables"]`, "    direction TB");
-    for (const t of tables) L.push(`    ${id("t:" + t)}[("${mtext(t)}")]:::table`);
-    L.push("  end");
-  }
-
-  for (const [screen, ls] of screenCalls) {
-    const seen = new Set<string>();
-    for (const l of ls) if (l.endpoint && !seen.has(l.endpoint.id)) {
-      seen.add(l.endpoint.id);
-      edges.push(`  ${id("s:" + screen)} --> ${id("e:" + l.endpoint.id)}`);
-    }
-  }
-  for (const e of shown) for (const t of e.tables) {
-    const m = t.match(/^(.*?) \((.*)\)$/);
-    const name = m ? m[1] : t;
-    const ops = m ? m[2] : "";
-    edges.push(`  ${id("e:" + e.id)} ${ops.includes("write") ? "==>" : "-.->"} ${id("t:" + name)}`);
-  }
-
-  L.push(...edges);
-  L.push(
-    "  classDef screen fill:#ddf4ff,stroke:#0969da,color:#0a3069",
-    "  classDef endpoint fill:#dafbe1,stroke:#1a7f37,color:#0f3d1d",
-    "  classDef unused fill:#f6f8fa,stroke:#8c959f,color:#57606a,stroke-dasharray:4 3",
-    "  classDef table fill:#fff8c5,stroke:#9a6700,color:#4d2d00",
-    "  classDef bad fill:#ffebe9,stroke:#cf222e,color:#82071e,stroke-width:2px",
-    ...["FE", "API", "DB"].filter((g) => L.some((l) => l.includes(`subgraph ${g}[`))).map((g) => `  style ${g} fill:transparent,stroke:#8c959f,stroke-dasharray:3 3`),
-  );
-  return { src: L.join("\n"), ids };
 }

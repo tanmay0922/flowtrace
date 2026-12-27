@@ -27,13 +27,23 @@ import path from "node:path";
 import type { FlowGraph } from "../graph/types.js";
 import { indexFrontend, type FrontendIndex } from "../indexers/frontend.js";
 import { saveFrontend } from "../graph/store.js";
-import { linkCalls, unusedEndpoints, renderLinks, traceFlow, renderFlowText } from "../trace/flow.js";
+import { linkCalls, unusedEndpoints, renderLinksPage, pageNote, traceFlow, renderFlowText } from "../trace/flow.js";
 
 import { renderDiff } from "../trace/diff.js";
 import { verifyChange } from "../trace/verify.js";
 import { VERSION } from "../version.js";
 
 const server = new McpServer({ name: "flowtrace", version: VERSION });
+
+/** Reading a very large project takes a while. Clients that ask for progress get a sign of life, so they don't time out. */
+const register = server.registerTool.bind(server) as (name: string, config: object, handler: (args: any, extra: any) => Promise<unknown>) => unknown;
+server.registerTool = ((name: string, config: object, handler: (args: any, extra: any) => Promise<unknown>) => register(name, config, async (args, extra) => {
+  const token = extra?._meta?.progressToken;
+  if (token === undefined) return handler(args, extra);
+  let n = 0;
+  const beat = setInterval(() => { extra.sendNotification({ method: "notifications/progress", params: { progressToken: token, progress: ++n, message: "reading the project" } }).catch(() => {}); }, 2000);
+  try { return await handler(args, extra); } finally { clearInterval(beat); }
+})) as typeof server.registerTool;
 
 /**
  * Agents edit files between calls, so an index is only reused while the files it came from are
@@ -62,6 +72,20 @@ function freshCache<T>(build: (root: string) => Promise<T>) {
 }
 const graphFor = freshCache<FlowGraph>(async (root) => { const g = await indexBackend(root); await saveGraph(g); return g; });
 const text = (t: string) => ({ content: [{ type: "text" as const, text: t }] });
+
+/** Everything returned is read by a model that pays for it, so no reply may be enormous. ~4k tokens. */
+const MAX_CHARS = 16_000;
+/** Cut at a line end and say how to get the rest. */
+function clip(s: string, how: string): string {
+  if (s.length <= MAX_CHARS) return s;
+  const kept = s.slice(0, s.lastIndexOf("\n", MAX_CHARS));
+  return `${kept}\n… ${s.slice(kept.length + 1).split("\n").length} more lines left out. ${how}`;
+}
+/** Half a diagram doesn't draw, so it's all or nothing. */
+const mermaidBlock = (src: string) => src.length > MAX_CHARS ? "The diagram is too big to return here; render_diagram writes it to a page instead." : "```mermaid\n" + src + "\n```";
+const limitArg = z.number().int().min(1).max(500).optional().describe("Rows to return, default 50");
+const offsetArg = z.number().int().min(0).optional().describe("Rows to skip, for the next page");
+const areaOf = (p: string) => { const s = p.split("/").filter(Boolean); return "/" + s.slice(0, Math.max(1, s.findIndex((x) => !/^(api|rest|v\d+)$/i.test(x)) + 1)).join("/"); };
 const backendArg = z.string().describe("Absolute path to the backend project root (Spring Boot, Express, Django, or a Next.js app with API routes)");
 
 server.registerTool(
@@ -80,16 +104,21 @@ server.registerTool(
 server.registerTool(
   "list_endpoints",
   {
-    description: "List the backend's HTTP endpoints with handler method and response type. Optional text filter on path or handler.",
-    inputSchema: { backend: backendArg, filter: z.string().optional() },
+    description: "List the backend's HTTP endpoints with handler method and response type, 50 at a time. On a big backend it starts with a count per area; pass filter (text in the method, path or handler, e.g. '/billing' or 'POST /api/users') to get just the ones you need.",
+    inputSchema: { backend: backendArg, filter: z.string().optional(), limit: limitArg, offset: offsetArg },
   },
-  async ({ backend, filter }) => {
+  async ({ backend, filter, limit, offset }) => {
     const g = await graphFor(backend);
     const f = filter?.toLowerCase();
-    const rows = g.endpoints
-      .filter((e) => !f || `${e.path} ${e.handler?.className}.${e.handler?.method}`.toLowerCase().includes(f))
-      .map((e) => `${e.method} ${e.path} → ${e.handler ? `${e.handler.className}.${e.handler.method}` : "?"}${e.responseType ? ` : ${e.responseType}` : ""}`);
-    return text(rows.join("\n") || "No endpoints match.");
+    const page = { filter, limit: limit ?? 50, offset: offset ?? 0 };
+    const hits = g.endpoints.filter((e) => !f || `${e.method} ${e.path} ${e.handler?.className}.${e.handler?.method}`.toLowerCase().includes(f));
+    const rows = hits.slice(page.offset, page.offset + page.limit).map((e) => `${e.method} ${e.path} → ${e.handler ? `${e.handler.className}.${e.handler.method}` : "?"}${e.responseType ? ` : ${e.responseType}` : ""}`);
+    if (!hits.length) return text("No endpoints match.");
+    const areas = new Map<string, number>();
+    if (hits.length > page.limit && !page.offset) for (const e of hits) areas.set(areaOf(e.path), (areas.get(areaOf(e.path)) ?? 0) + 1);
+    const summary = [...areas].sort((a, b) => b[1] - a[1]);
+    const head = summary.length > 1 ? [`${hits.length} endpoints: ${summary.slice(0, 40).map(([a, n]) => `${a} ${n}`).join(", ")}${summary.length > 40 ? `, and ${summary.length - 40} more areas` : ""}`, ""] : [];
+    return text(clip([...head, ...rows, pageNote(rows.length, hits.length, page)].filter((x, i, all) => x || i < all.length - 1).join("\n"), "Use filter or a smaller limit."));
   },
 );
 
@@ -115,7 +144,7 @@ server.registerTool(
       backend: backendArg,
       url: z.string().describe("Endpoint path or frontend URL"),
       method: z.string().optional().describe("HTTP method; strongly recommended"),
-      format: z.enum(["text", "mermaid", "both"]).optional(),
+      format: z.enum(["text", "mermaid", "both"]).optional().describe("Default text. Ask for mermaid when the user wants to see a diagram"),
     },
   },
   async ({ backend, url, method, format }) => {
@@ -123,10 +152,10 @@ server.registerTool(
     const [best] = matchEndpoint(g, url, method);
     if (!best) return text(`No endpoint matches ${method ?? ""} ${url}.`);
     const t = traceEndpoint(g, best.endpoint.id);
-    const f = format ?? "both";
+    const f = format ?? "text";
     const parts: string[] = [];
-    if (f !== "mermaid") parts.push(renderTraceText(t));
-    if (f !== "text") parts.push("```mermaid\n" + endpointSequence(t) + "\n```");
+    if (f !== "mermaid") parts.push(clip(renderTraceText(t), "Read the handler's file for the rest."));
+    if (f !== "text") parts.push(mermaidBlock(endpointSequence(t)));
     parts.push("Lines marked (?) are lower-confidence guesses; say so when explaining them.");
     return text(parts.join("\n\n"));
   },
@@ -163,13 +192,17 @@ server.registerTool(
 server.registerTool(
   "list_api_calls",
   {
-    description: "Every HTTP call in the frontend, with the backend endpoint and handler it hits. Also lists backend endpoints the frontend never calls. Use only_problems to see just unmatched/ambiguous calls (contract drift).",
-    inputSchema: { frontend: frontendArg, backend: backendArg, only_problems: z.boolean().optional() },
+    description: "Every HTTP call in the frontend, with the backend endpoint and handler it hits. Problems come first, 50 rows at a time. Start with only_problems to see just the calls that reach no route (contract drift).",
+    inputSchema: {
+      frontend: frontendArg, backend: backendArg, only_problems: z.boolean().optional(),
+      filter: z.string().optional().describe("Text in the URL, file or endpoint"), limit: limitArg, offset: offsetArg,
+      show_unused: z.boolean().optional().describe("Also list backend endpoints this frontend never calls (otherwise just their number)"),
+    },
   },
-  async ({ frontend, backend, only_problems }) => {
+  async ({ frontend, backend, only_problems, filter, limit, offset, show_unused }) => {
     const [fe, be] = await Promise.all([frontendWith(frontend, backend), graphFor(backend)]);
     const links = linkCalls(fe, be);
-    return text(renderLinks(links, unusedEndpoints(links, be), { onlyProblems: only_problems }));
+    return text(clip(renderLinksPage(links, unusedEndpoints(links, be), { filter, limit: limit ?? 50, offset: offset ?? 0 }, { onlyProblems: only_problems, showUnused: show_unused }), "Use filter or a smaller limit."));
   },
 );
 
@@ -181,16 +214,16 @@ server.registerTool(
       frontend: frontendArg,
       backend: backendArg,
       start: z.string().describe("Component/class/function name (e.g. OwnerDetailComponent, OrderPage, useOrders), a file path, or file:line"),
-      format: z.enum(["text", "mermaid", "both"]).optional(),
+      format: z.enum(["text", "mermaid", "both"]).optional().describe("Default text. Ask for mermaid when the user wants to see a diagram"),
     },
   },
   async ({ frontend, backend, start, format }) => {
     const [fe, be] = await Promise.all([frontendWith(frontend, backend), graphFor(backend)]);
     const flow = traceFlow(fe, be, start);
-    const f = format ?? "both";
+    const f = format ?? "text";
     const parts: string[] = [];
-    if (f !== "mermaid") parts.push(renderFlowText(flow));
-    if (f !== "text") parts.push("```mermaid\n" + flowSequence(flow) + "\n```");
+    if (f !== "mermaid") parts.push(clip(renderFlowText(flow), "Start from a smaller component or function (file:line works)."));
+    if (f !== "text") parts.push(mermaidBlock(flowSequence(flow)));
     parts.push("⚠ / ✗ / (?) mark uncertain or missing links; mention them when explaining.");
     return text(parts.join("\n\n"));
   },
@@ -199,23 +232,38 @@ server.registerTool(
 server.registerTool(
   "render_diagram",
   {
-    description: "Write an interactive HTML page of diagrams for a project (app map of screens → endpoints → tables with problems in red, plus a sequence diagram per screen and per endpoint) and return its path and the app-map Mermaid source. Give the user the path to open.",
+    description: "Write an interactive HTML page of diagrams for a project (app map of screens → endpoints → tables with problems in red, plus a sequence diagram per screen and per endpoint) and return its path. Give the user the path to open. Big projects get an overview with one map per area; pass area to get that map's Mermaid source here.",
     inputSchema: {
       frontend: z.string().optional().describe("Frontend project root (omit for a backend-only project)"),
       backend: z.string().optional().describe("Backend project root (omit for a frontend-only project; same path for a repo with both)"),
       out: z.string().optional().describe("Absolute output path; defaults to <project>/flowtrace-diagram.html"),
+      area: z.string().optional().describe("Return the Mermaid source of this area's map, e.g. \"billing\". \"all\" returns the whole map or overview"),
     },
   },
-  async ({ frontend, backend, out }) => {
+  async ({ frontend, backend, out, area }) => {
     const root = frontend ?? backend;
     if (!root) return text("Pass frontend and/or backend.");
     const [fe, be] = await Promise.all([frontend ? (backend ? frontendWith(frontend, backend) : frontendFor(frontend)) : undefined, backend ? graphFor(backend) : undefined]);
     const model = buildDiagramModel(path.basename(path.resolve(root)), fe, be);
     const file = out ?? path.join(path.resolve(root), "flowtrace-diagram.html");
     await writeFile(file, renderDiagramHtml(model));
-    return text(`Wrote ${file} (${model.screens.length} screens, ${model.endpoints.length} endpoints, ${model.problems.length} problems).\n\nApp map:\n\`\`\`mermaid\n${model.map}\n\`\`\``);
+    return text(`Wrote ${file} (${model.screens.length} screens, ${model.endpoints.length} endpoints, ${model.problems.length} problems).` + mapText(model, area));
   },
 );
+
+/** The map source is only worth its tokens when it's small or was asked for. */
+function mapText(model: ReturnType<typeof buildDiagramModel>, area?: string): string {
+  const list = model.areas.length ? `\n\nAreas: ${model.areas.map((a) => `${a.name} (${a.endpoints}${a.problems ? `, ✗${a.problems}` : ""})`).join(", ")}` : "";
+  const q = area?.toLowerCase();
+  if (q && q !== "all") {
+    const hits = model.areas.filter((a) => a.name.toLowerCase() === q);
+    const near = hits.length ? hits : model.areas.filter((a) => a.name.toLowerCase().includes(q));
+    if (near.length === 1) return `\n\n${near[0].name}:\n${mermaidBlock(near[0].map)}`;
+    if (model.areas.length) return `\n\n${near.length ? `Several areas match "${area}": ${near.map((a) => a.name).join(", ")}.` : `No area "${area}".${list}`}`;
+  }
+  if (q || model.map.length <= 4000 && !model.areas.length) return `\n\nApp map:\n${mermaidBlock(model.map)}`;
+  return `${list || "\n"}\n${model.areas.length ? "Pass area to get one area's map as Mermaid." : "Pass area=\"all\" to get the map as Mermaid."}`;
+}
 
 server.registerTool(
   "verify_change",
@@ -235,7 +283,7 @@ server.registerTool(
     if (!r.changed) notes.push(`Nothing differs from ${r.against}, so this checked no change. If you already committed, pass base (e.g. "main").`);
     if (!frontend || !backend) notes.push(`Only the ${frontend ? "frontend" : "backend"} was given, so calls were not matched to routes. Pass both paths for a full check.`);
     if (!r.diff.ok) notes.push("Fix the broken connections, then run verify_change again.");
-    return text([renderDiff(r.diff, r.against), ...notes].join("\n\n"));
+    return text([clip(renderDiff(r.diff, r.against), "Fix these first, then run it again."), ...notes].join("\n\n"));
   },
 );
 

@@ -28,7 +28,7 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
   const exact = (call: ApiCall) => be.framework === "next" && /^(\/|https?:)/.test(call.url);
   const links = fe.apiCalls.map((call): CallLink => {
     // fetch(url): with nothing literal to go on, any match would be made up
-    if (normalizeUrl(call.url).every((s) => s === "*") && /\{/.test(call.url)) return { call, score: 0, status: "unmatched", note: "the whole URL is only known at run time", unsure: "the whole URL is only known at run time" };
+    if (normalizeUrl(call.url).every((s) => s === "*") && (/\{/.test(call.url) || !call.url)) return { call, score: 0, status: "unmatched", note: "the whole URL is only known at run time", unsure: "the whole URL is only known at run time" };
     const method = call.method === "UNKNOWN" ? undefined : call.method;
     const good = (m: EndpointMatch) => m.score >= MIN_SCORE && (!exact(call) || m.reason === "full path match");
     const ms = be.framework === "next" ? nextMatches(be, call.url, method, good) : matchEndpoint(be, call.url, method).filter(good);
@@ -54,18 +54,38 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
     };
   });
   const own = new Set(links.filter((l) => l.endpoint).map((l) => hostOf(l.call.url)));
+  const knownBases = new Set(links.filter((l) => l.endpoint).flatMap((l) => l.call.unresolved));
   for (const l of links) {
     if (l.status === "ambiguous" && be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")})`;
     if (l.status !== "unmatched") continue;
-    if (l.call.asset) l.unsure = "a file in public/";
+    if (l.call.asset) l.unsure = "a static file, not an API call";
     else if (l.call.wrapper) l.unsure = "written inside a wrapper; none of its callers passes a readable URL";
     else if (isExternal(l.call.url, own)) l.unsure = "looks like a third-party URL";
     else if (be.framework === "next" && /^https?:\/\/[^/]*\{/.test(l.call.url)) l.unsure = "the host is only known at run time";
     else if (/\w(\{[^{}]*\}){2,}(\?|$)/.test(l.call.url)) l.unsure = "the end of the path is only known at run time";
+    else if (l.call.approximate) l.unsure = "the URL is changed before it is used";
+    else if (outsideReason(l.call, be)) l.unsure = outsideReason(l.call, be);
+    else if (l.call.unresolved.length && !l.call.unresolved.some((b) => knownBases.has(b))) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")}) and no call that uses it reaches this backend, so it may be another server`;
+    else if (gluedTail(l.call, be)) l.unsure = "the end of the path is only known at run time";
+    else if (be.generator) l.unsure = `${be.generator} creates routes at run time`;
+    else if (be.framework === "next" && /^https?:\/\/(localhost|127\.0\.0\.1):(?!3000\b)\d+/.test(l.call.url)) l.unsure = "goes to another local server";
     else if (runtimeSegment(l.call, be)) l.unsure = "part of the path is only known at run time";
     else if (be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")}), so this may go to another server`;
+    if (!l.unsure && l.note?.startsWith("base URL not resolved")) l.note = "no backend route with this path"; // other calls with that base do arrive
   }
   return links;
+}
+
+const outsideReason = (call: ApiCall, be: FlowGraph) => be.outside?.find((o) => new RegExp(o.pattern, "i").test(normalizeUrl(call.url).join("/")))?.reason;
+
+/** `/api/alarm${query.toPath()}`: usually a query string, but if only longer routes start like that it may be a path. */
+function gluedTail(call: ApiCall, be: FlowGraph): boolean {
+  if (!/[\w-]\{[^{}]*\}$/.test(call.url.split(/[?#&]/)[0])) return false;
+  const segs = normalizeUrl(call.url);
+  return be.endpoints.some((e) => {
+    const r = e.path.split("/").filter(Boolean);
+    return r.length > segs.length && segs.every((s, i) => s === r[i] || (s === "*" && r[i].startsWith("{")));
+  });
 }
 
 /**
@@ -217,12 +237,16 @@ export function findUnits(fe: FrontendIndex, query: string): Unit[] {
   return fe.units.filter((u) => u.name.toLowerCase().includes(lower));
 }
 
-export function traceFlow(fe: FrontendIndex, be: FlowGraph, query: string, maxDepth = 6): Flow {
+/** What every traceFlow needs. Matching all calls is the slow part, so build this once when tracing many screens. */
+export interface FlowContext { units: Map<string, Unit>; links: Map<string, CallLink>; traces: Map<string, Trace> }
+export function flowContext(fe: FrontendIndex, be: FlowGraph, links = linkCalls(fe, be)): FlowContext {
+  return { units: new Map(fe.units.map((u) => [u.id, u])), links: new Map(links.map((l) => [l.call.id, l])), traces: new Map() };
+}
+
+export function traceFlow(fe: FrontendIndex, be: FlowGraph, query: string, maxDepth = 6, shared?: FlowContext): Flow {
   const starts = findUnits(fe, query);
   if (!starts.length) throw new Error(`No component/function matches "${query}". Try a class name, function name or file path.`);
-  const units = new Map(fe.units.map((u) => [u.id, u]));
-  const linkById = new Map(linkCalls(fe, be).map((l) => [l.call.id, l]));
-  const traceCache = new Map<string, Trace>();
+  const { units, links: linkById, traces: traceCache } = shared ?? flowContext(fe, be);
 
   const nodes: FlowNode[] = [];
   const seen = new Set<string>();
@@ -269,7 +293,7 @@ export function renderFlowText(flow: Flow, opts: { backend?: boolean } = {}): st
     for (const { link, trace } of n.calls) {
       const c = link.call;
       out.push(`${pad}  ⇢ ${c.method} ${c.url}  (${c.client}, ${short(c.loc.file)}:${c.loc.line}${c.responseType ? `, expects ${c.responseType}` : ""})`);
-      if (!link.endpoint) { out.push(`${pad}    ✗ no backend match — ${link.note}`); continue; }
+      if (!link.endpoint) { out.push(link.unsure ? `${pad}    ? not checked — ${link.unsure}` : `${pad}    ✗ no backend match — ${link.note}`); continue; }
       const flag = link.status === "ambiguous" ? `  ⚠ ambiguous, also: ${link.alternatives!.join(" | ")}` : link.note ? `  (${link.note})` : "";
       out.push(`${pad}    ⇒ ${link.endpoint.id}  match ${link.score.toFixed(2)}${flag}`);
       if (!showBackend || !trace) continue;
@@ -293,6 +317,42 @@ function dtoFields(d?: Record<string, unknown>): string {
   return ` { ${k.slice(0, 8).join(", ")}${k.length > 8 ? ", …" : ""} }`;
 }
 
+
+/** What a list looks like when the reader is an agent paying for every line. */
+export interface Page { filter?: string; limit: number; offset: number }
+
+export function pageNote(shown: number, total: number, p: Page): string {
+  if (!total || (shown === total && !p.offset)) return "";
+  if (!shown) return `Nothing at offset ${p.offset}; there are ${total}.`;
+  const end = p.offset + shown;
+  return `Showing ${p.offset + 1}-${end} of ${total}.${end < total ? ` Narrow with filter, or pass offset=${end} for more.` : ""}`;
+}
+
+/** Problems first, one line per call, a page at a time. */
+export function renderLinksPage(all: CallLink[], unused: Endpoint[], p: Page, opts: { onlyProblems?: boolean; showUnused?: boolean } = {}): string {
+  const has = (...s: (string | undefined)[]) => !p.filter || s.join(" ").toLowerCase().includes(p.filter.toLowerCase());
+  const rank = (l: CallLink) => (isDrift(l) ? 0 : l.unsure ? 1 : 2);
+  const hits = all.filter((l) => (!opts.onlyProblems || isDrift(l)) && has(l.call.method, l.call.url, l.call.loc.file, l.endpoint?.id));
+  const page = hits.sort((a, b) => rank(a) - rank(b)).slice(p.offset, p.offset + p.limit);
+  const count = (f: (l: CallLink) => boolean) => all.filter(f).length;
+  const out = [`${all.length} frontend calls: ${count((l) => l.status === "matched")} matched, ${count(isDrift)} problems, ${count((l) => !!l.unsure)} not checked. ${unused.length} backend endpoints are never called from here.`];
+  if (opts.onlyProblems && !count(isDrift)) out.push("No problems: every call that could be checked reaches a backend route.");
+  else if (!hits.length) out.push("No calls match the filter.");
+  for (const l of page) {
+    const mark = l.unsure ? "?" : l.status === "matched" ? "✓" : l.status === "ambiguous" ? "⚠" : "✗";
+    const to = l.endpoint ? `→ ${l.endpoint.id}${l.alternatives ? ` or ${l.alternatives.join(" or ")}` : ""}` : `— ${l.unsure ?? l.note}`;
+    out.push(`${mark} ${l.call.method} ${l.call.url}  ${l.call.loc.file}:${l.call.loc.line}  ${to}`);
+  }
+  const note = pageNote(page.length, hits.length, p);
+  if (note) out.push(note);
+  if (opts.showUnused) {
+    const u = unused.filter((e) => has(e.id));
+    out.push("", `Never called by this frontend (${u.length}):`, ...u.slice(p.offset, p.offset + p.limit).map((e) => `  ${e.id}`));
+    const n = pageNote(u.slice(p.offset, p.offset + p.limit).length, u.length, p);
+    if (n) out.push(n);
+  }
+  return out.join("\n");
+}
 
 export function renderLinks(all: CallLink[], unused: Endpoint[], opts: { onlyProblems?: boolean } = {}): string {
   const out: string[] = [];

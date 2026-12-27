@@ -1,11 +1,14 @@
 /** Index a project as it is now and as it was at a git revision, and diff the two. */
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { checkoutBaseline, type Baseline } from "../graph/baseline.js";
 import { saveFrontend, saveGraph } from "../graph/store.js";
 import { BACKENDS, detectProject } from "../indexers/detect.js";
 import { indexFrontend } from "../indexers/frontend.js";
 import { indexBackend, indexFrontendOnly } from "../indexers/project.js";
+import { listFiles } from "../indexers/files.js";
 import { hasSyntaxError } from "../parse/treesitter.js";
 import { diffContract, type ContractDiff, type Finding, type Side } from "./diff.js";
 
@@ -33,7 +36,17 @@ export async function verifyChange(o: VerifyOptions): Promise<VerifyResult> {
     const be = same ? fe : backend ? await take(backend, o.backendBase ?? o.base) : undefined;
     const [had, has] = backend ? [await hasBackend(be!.dir), await hasBackend(backend)] : [true, true];
     if (!had && !has) throw new Error(`No supported backend (${BACKENDS}) found in ${backend}. If it lives in another folder, pass that path as the backend.`);
-    const base = await indexSides(fe?.dir, had ? be?.dir : undefined);
+    // Reading a project is the slow part. In two folders, the one without changes is only read once.
+    const still = (b?: Baseline) => !same && !!b && !b.changed.length;
+    // Java and Python backends don't read .ts files, so a frontend edit in the same repo leaves them as they were
+    const reads = had && has && be ? { spring: /\.(java|ya?ml|json|properties|xml|gradle|kts?)$/, django: /\.py$/ }[(await detectProject(backend!)).backend as string] : undefined;
+    const backendStill = !!reads && !be!.changed.some((f) => reads.test(f));
+    const now: Side = {};
+    if ((still(be) && had && has) || backendStill) now.backend = await indexBackend(backend!);
+    if (still(fe)) now.frontend = await indexFrontendOnly(frontend!);
+    const base = await remembered([frontend, backend], [fe, be], async () => ({
+      backend: now.backend ?? (had && be ? await indexBackend(be.dir) : undefined), frontend: now.frontend,
+    }), async (s) => ({ ...s, frontend: s.frontend ?? (fe ? await indexFront(fe.dir, same, s.backend) : undefined) }));
     // the change adds the backend: whatever didn't resolve before isn't this change's fault
     if (!had) base.backend = { version: 1, root: be!.dir, indexedAt: "", endpoints: [], nodes: [], edges: [], warnings: [] };
     let head: Side;
@@ -41,8 +54,11 @@ export async function verifyChange(o: VerifyOptions): Promise<VerifyResult> {
     if (backend && base.backend && !has) {
       // the change removed the app itself (server.js, manage.py…): every call is now unanswered
       const gone = { ...base.backend, root: backend, endpoints: [], unreachable: [], warnings: [`the backend's entry point not found in source: no ${BACKENDS} left in this folder`] };
-      head = { backend: gone, frontend: (await indexSides(frontend, undefined)).frontend };
-    } else head = await indexSides(frontend, backend);
+      head = { backend: gone, frontend: now.frontend ?? (frontend ? await indexFront(frontend, false) : undefined) };
+    } else {
+      const b = now.backend ?? (backend ? await indexBackend(backend) : undefined);
+      head = { backend: b, frontend: now.frontend ?? (frontend ? await indexFront(frontend, same, b) : undefined) };
+    }
     for (const [root, b] of same ? [[frontend, fe]] as const : [[frontend, fe], [backend, be]] as const) if (root && b) unsure.push(...await unreadable(root, b));
     if (head.backend) await saveGraph(head.backend);
     if (head.frontend) await saveFrontend(head.frontend);
@@ -55,12 +71,25 @@ export async function verifyChange(o: VerifyOptions): Promise<VerifyResult> {
   }
 }
 
-async function indexSides(frontend?: string, backend?: string): Promise<Side> {
-  const be = backend ? await indexBackend(backend) : undefined;
-  if (!frontend) return { backend: be };
-  if (frontend !== backend) return { backend: be, frontend: await indexFrontendOnly(frontend) };
-  return { backend: be, frontend: await indexFrontend(frontend, { exclude: be?.files ?? [] }) };
+/** The old version doesn't change, so an agent that verifies after every edit only pays for reading it once. */
+const memory = new Map<string, Side>();
+async function remembered(roots: (string | undefined)[], bases: (Baseline | undefined)[], first: () => Promise<Side>, rest: (s: Side) => Promise<Side>): Promise<Side> {
+  const h = createHash("sha1").update(roots.join("\0"));
+  // the ignored .env files copied next to it are the one thing the commit doesn't pin down
+  for (const b of new Set(bases)) if (b) {
+    h.update(`\0${b.sha}`);
+    for (const f of await listFiles(b.dir)) if (/(^|\/)\.env(\.|$)/.test(f)) h.update(f).update(await readFile(path.join(b.dir, f)).catch(() => "")); // may be a dead link
+  }
+  const key = h.digest("hex");
+  const hit = memory.get(key);
+  if (hit) return { ...hit };
+  const side = await rest(await first());
+  if (memory.size >= 4) memory.delete(memory.keys().next().value!);
+  memory.set(key, side);
+  return { ...side };
 }
+
+const indexFront = (root: string, same: boolean, be?: Side["backend"]) => (same ? indexFrontend(root, { exclude: be?.files ?? [] }) : indexFrontendOnly(root));
 
 async function hasBackend(root: string): Promise<boolean> {
   try { return !!(await detectProject(root)).backend; } catch { return false; }

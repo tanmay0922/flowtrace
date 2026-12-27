@@ -96,6 +96,10 @@ export interface FlowGraph {
   unreachable?: { method: HttpMethod; path: string; where: string; reason: string }[];
   /** Next.js rewrites / redirects that stay inside the app: "/old/{...p?}" is answered by "/api/{...p?}". */
   forwards?: { from: string; to: string }[];
+  /** A library that creates routes at run time from models (finale-rest…), so "no such route" can't be proven. */
+  generator?: string;
+  /** URLs answered by the framework (login filters, actuator), as regular expressions on the path. */
+  outside?: { pattern: string; reason: string }[];
   nodes: GraphNode[];
   edges: GraphEdge[];
   warnings: string[];

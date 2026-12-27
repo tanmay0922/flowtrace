@@ -11,7 +11,7 @@
  *  - repository -> entity -> table edges
  */
 import path from "node:path";
-import { parseJavaFile, baseType, typeArgs, type JavaClass, type JavaMethod, type Annotation } from "./java.js";
+import { resolveConstants, parseJavaFile, baseType, typeArgs, type JavaClass, type JavaMethod, type Annotation } from "./java.js";
 import { readSpringConfig, resolvePlaceholders, type SpringConfig } from "./config.js";
 import { readSpecs, type Spec, type SpecOperation } from "./openapi.js";
 import { listFiles, isTestPath } from "./files.js";
@@ -43,6 +43,7 @@ async function indexSpringBackendFiles(rootDir: string): Promise<FlowGraph> {
     catch (e) { warnings.push(`parse failed: ${f} (${(e as Error).message})`); }
   }
 
+  resolveConstants(classes);
   const model = new Model(classes, config);
   const endpoints = findEndpoints(model, config, specs, warnings);
   applyInterceptors(model, endpoints, warnings);
@@ -121,7 +122,7 @@ async function indexSpringBackendFiles(rootDir: string): Promise<FlowGraph> {
   if (!endpoints.length) warnings.push("No HTTP endpoints found. Is this a Spring Boot backend root?");
 
   return {
-    version: 1,
+    version: 1, outside: outside(classes),
     root,
     indexedAt: new Date().toISOString(),
     endpoints,
@@ -380,6 +381,14 @@ export function antMatch(pattern: string, path: string): boolean {
 /* ------------------------------------------------------------------ */
 
 interface CallTarget { id: string; cls: JavaClass; line?: number; confidence: number; via: string }
+
+/** URLs that are answered without a controller. */
+function outside(classes: JavaClass[]): NonNullable<FlowGraph["outside"]> {
+  const out = [{ pattern: "(^|/)(actuator|management)/[\\w-]+", reason: "looks like a Spring Boot Actuator URL" }];
+  if (classes.some((c) => hasAnn(c.annotations, "EnableWebSecurity") || c.methods.some((m) => m.returnType === "SecurityFilterChain") || c.extends.includes("WebSecurityConfigurerAdapter")))
+    out.push({ pattern: "(^|/)(login|logout|signin|signout|token|oauth2?|saml2?)(/|$)", reason: "probably answered by Spring Security, not a controller" });
+  return out;
+}
 
 class Model {
   private bySimple = new Map<string, JavaClass[]>();

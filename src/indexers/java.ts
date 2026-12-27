@@ -47,6 +47,8 @@ export interface JavaClass {
   annotations: Annotation[];
   extends: string[];       // superclass, or super-interfaces for interfaces
   implements: string[];
+  /** static final String constants, unresolved parts marked (see constantRef) */
+  constants: Record<string, string>;
   typeArgsOfSupers: Record<string, string[]>; // "JpaRepository" -> ["Owner","Integer"]
   fields: JavaField[];
   methods: JavaMethod[];
@@ -79,7 +81,7 @@ function readClass(node: SyntaxNode, pkg: string, file: string): JavaClass {
 
   const ext: string[] = [];
   const impl: string[] = [];
-  const typeArgsOfSupers: Record<string, string[]> = {};
+  const typeArgsOfSupers: Record<string, string[]> = Object.create(null);
   const noteType = (t: SyntaxNode, into: string[]) => {
     const base = baseType(t.text);
     into.push(base);
@@ -97,6 +99,7 @@ function readClass(node: SyntaxNode, pkg: string, file: string): JavaClass {
   const body = node.childForFieldName("body");
   const fields: JavaField[] = [];
   const methods: JavaMethod[] = [];
+  const constants: Record<string, string> = Object.create(null);
 
   // Record components behave like fields.
   const recordParams = node.type === "record_declaration" ? node.childForFieldName("parameters") : null;
@@ -115,6 +118,13 @@ function readClass(node: SyntaxNode, pkg: string, file: string): JavaClass {
         const anns = annotationsOf(childOfType(member, "modifiers"));
         for (const d of member.namedChildren.filter((c) => c.type === "variable_declarator")) {
           fields.push({ name: d.childForFieldName("name")?.text ?? "?", type, annotations: anns });
+          const init = type === "String" ? d.childForFieldName("value") : undefined;
+          if (init && /^(string_literal|binary_expression|identifier|field_access)$/.test(init.type)) constants[d.childForFieldName("name")!.text] = [annotationValue(init)].flat().join("");
+        }
+      } else if (member.type === "constant_declaration") { // in an interface
+        for (const d of member.namedChildren.filter((c) => c.type === "variable_declarator")) {
+          const init = d.childForFieldName("value");
+          if (init && /^(string_literal|binary_expression|identifier|field_access)$/.test(init.type)) constants[d.childForFieldName("name")!.text] = [annotationValue(init)].flat().join("");
         }
       } else if (member.type === "method_declaration") {
         methods.push(readMethod(member));
@@ -131,6 +141,7 @@ function readClass(node: SyntaxNode, pkg: string, file: string): JavaClass {
     annotations: annotationsOf(modifiers),
     extends: ext,
     implements: impl,
+    constants,
     typeArgsOfSupers,
     fields,
     methods,
@@ -152,7 +163,7 @@ function readMethod(node: SyntaxNode): JavaMethod {
   }
 
   const invocations: Invocation[] = [];
-  const locals: Record<string, string> = {};
+  const locals: Record<string, string> = Object.create(null); // a variable may be called "constructor"
   const strings: string[] = [];
   const body = node.childForFieldName("body");
   if (body) {
@@ -233,7 +244,31 @@ function annotationValue(node: SyntaxNode): string | string[] {
   if (node.type === "binary_expression") {
     return node.namedChildren.map((c) => annotationValue(c)).flat().join("");
   }
-  return node.text; // identifiers, RequestMethod.GET, constants
+  if (node.type === "parenthesized_expression") return annotationValue(node.namedChildren[0]);
+  if (/^(identifier|field_access|scoped_identifier)$/.test(node.type) && /^([\w.]+\.)?[A-Z][A-Z0-9_]*$/.test(node.text)) return `\u0001${node.text}\u0001`;
+  return node.text;
+}
+
+/** Put the values of `TbUrlConstants.PREFIX + "/x"` into annotations, once every class has been read. */
+export function resolveConstants(classes: JavaClass[]): void {
+  const byName = new Map<string, JavaClass[]>();
+  for (const c of classes) byName.set(c.name, [...(byName.get(c.name) ?? []), c]);
+  const find = (c: JavaClass, ref: string, depth: number): string | undefined => {
+    const parts = ref.split("."), name = parts.pop()!, owner = parts.pop();
+    const from = owner ? byName.get(owner) ?? [] : [c, ...[...c.extends, ...c.implements].flatMap((s) => byName.get(s) ?? [])];
+    let hit = from.find((x) => name in x.constants);
+    if (!hit && !owner) { const all = classes.filter((x) => name in x.constants); if (new Set(all.map((x) => x.constants[name])).size === 1) hit = all[0]; } // import static
+    return hit && fill(hit, hit.constants[name], depth + 1);
+  };
+  const fill = (c: JavaClass, s: string, depth = 0): string => s.replace(/\u0001([^\u0001]+)\u0001/g, (_, ref: string) => (depth < 6 ? find(c, ref, depth) : undefined) ?? ref);
+  const fix = (c: JavaClass, anns: Annotation[]) => {
+    for (const a of anns) for (const k of Object.keys(a.args)) { const v = a.args[k]; a.args[k] = Array.isArray(v) ? v.map((x) => fill(c, x)) : fill(c, v); }
+  };
+  for (const c of classes) {
+    fix(c, c.annotations);
+    for (const f of c.fields) fix(c, f.annotations);
+    for (const m of c.methods) { fix(c, m.annotations); for (const p of m.params) fix(c, p.annotations); }
+  }
 }
 
 /** "ResponseEntity<List<OwnerDto>>" -> "ResponseEntity"; "java.util.List<X>" -> "List" */

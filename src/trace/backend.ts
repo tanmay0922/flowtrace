@@ -54,7 +54,8 @@ export function normalizeUrl(url: string): string[] {
   let u = url.trim().replace(/^["'`]|["'`]$/g, "");
   u = u.replace(/^[a-z]+:\/\/[^/]+/i, "");          // drop scheme+host
   u = u.replace(/\$\{[^}]*\}\/?/g, (m) => (m.endsWith("/") ? "*/" : "*")); // ${env.apiUrl}/owners -> leading var
-  u = u.split(/[?#]/)[0];
+  u = u.split(/[?#]/)[0].split(/(?:\{[^{}]*\})?&/)[0]; // "/x{query}&type=a" is a query string too
+  u = u.replace(/^\{[^{}]*(url|api|base|host|server|root|prefix|origin)[^{}]*\}(?=\w)/i, ""); // `${SERVER_API_URL}api/users`
   return u.split("/").filter(Boolean)
     .map((s) => (/^(\{.+\}|:.+|\*)$/.test(s) ? "*" : s))
     // `/users${query}`: a variable glued to the end of the last word is a query string, not a segment
@@ -79,13 +80,26 @@ export interface Trace {
   dtos: { kind: "accepts" | "returns"; node: GraphNode }[];
 }
 
-export function traceEndpoint(g: FlowGraph, endpointId: string, maxDepth = 6): Trace {
-  const endpoint = g.endpoints.find((e) => e.id === endpointId);
-  if (!endpoint) throw new Error(`Unknown endpoint: ${endpointId}`);
-  const nodes = new Map(g.nodes.map((n) => [n.id, n]));
+/** Lookup tables for a finished graph, so tracing hundreds of endpoints doesn't rebuild them each time. */
+interface GraphLookup { size: number; nodes: Map<string, GraphNode>; out: Map<string, GraphEdge[]>; endpoints: Map<string, Endpoint> }
+const lookups = new WeakMap<FlowGraph, GraphLookup>();
+function lookup(g: FlowGraph): GraphLookup {
+  const size = g.nodes.length + g.edges.length + g.endpoints.length;
+  const hit = lookups.get(g);
+  if (hit?.size === size) return hit;
   const out = new Map<string, GraphEdge[]>();
-  for (const e of g.edges) out.set(e.from, [...(out.get(e.from) ?? []), e]);
+  for (const e of g.edges) { const l = out.get(e.from); if (l) l.push(e); else out.set(e.from, [e]); }
+  const endpoints = new Map<string, Endpoint>();
+  for (const e of g.endpoints) if (!endpoints.has(e.id)) endpoints.set(e.id, e);
+  const made = { size, nodes: new Map(g.nodes.map((n) => [n.id, n])), out, endpoints };
+  lookups.set(g, made);
+  return made;
+}
 
+export function traceEndpoint(g: FlowGraph, endpointId: string, maxDepth = 6): Trace {
+  const { nodes, out, endpoints } = lookup(g);
+  const endpoint = endpoints.get(endpointId);
+  if (!endpoint) throw new Error(`Unknown endpoint: ${endpointId}`);
   const steps: TraceStep[] = [];
   const touchedClasses = new Set<string>();
   const start = `endpoint:${endpoint.id}`;

@@ -75,6 +75,9 @@ ${csp}
   .badge.dim { background:var(--panel); color:var(--dim); border:1px solid var(--line); }
   .detail h2 { font-size:16px; margin:0 0 4px; word-break:break-all; } .meta { color:var(--dim); font-size:12px; margin-bottom:8px; }
   .detail .canvas { height:calc(100vh - 280px); }
+  .areas { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 8px; color:var(--dim); font-size:12px; }
+  .areas select { font:inherit; font-size:13px; padding:4px 8px; max-width:100%; border:1px solid var(--line); border-radius:6px; background:var(--bg); color:var(--fg); }
+  .area { cursor:pointer; } .area:hover rect { filter:brightness(.96); stroke-width:2.5px; }
   .problems { display:grid; gap:10px; max-width:1100px; }
   .problem { border:1px solid var(--line); border-left:4px solid var(--bad); border-radius:6px; padding:10px 14px; background:var(--panel); }
   .problem .k { font-size:11px; text-transform:uppercase; letter-spacing:.04em; color:var(--bad); font-weight:600; }
@@ -104,6 +107,7 @@ ${csp}
       <i style="background:#f6f8fa;border-color:#8c959f"></i>no frontend caller
       <i style="background:#fff8c5;border-color:#9a6700"></i>table (thick arrow = writes)
       <i style="background:#ffebe9;border-color:#cf222e"></i>problem</p>
+    ${m.areas.length ? `<div class="areas"><select id="area" aria-label="Part of the app"><option value="-1">Overview (${m.areas.length} areas)</option>${m.areas.map((a, i) => `<option value="${i}">${esc(a.name)} · ${a.endpoints} endpoint${a.endpoints === 1 ? "" : "s"}${a.problems ? ` · ✗ ${a.problems}` : ""}</option>`).join("")}</select><span>This project is too big for one map. Click an area, or pick it here, to see its screens, endpoints and tables.</span></div>` : ""}
     <div class="canvas" id="map"><div class="tools"><button data-z="in">+</button><button data-z="out">−</button><button data-z="fit">Fit</button><button data-copy="map">Copy Mermaid</button></div><div class="inner"></div></div>
   </section>
   <section class="tab" id="tab-screens"><div class="split">
@@ -260,7 +264,16 @@ $("#problems").innerHTML = M.problems.length ? M.problems.map((p) => '<div class
 
 // map
 const map = $("#map"); wire(map);
-await draw(map, M.map, "map");
+async function showArea(i) {
+  const pickList = $("#area"); if (pickList) pickList.value = String(i);
+  await draw(map, i < 0 ? M.map : M.areas[i].map, "map");
+  if (i < 0) for (const g of map.querySelectorAll("g.node")) {
+    const a = M.areaNodes[(g.id.match(/flowchart-(n\\d+)-/) || [])[1]];
+    if (a !== undefined) { g.classList.add("area"); g.addEventListener("click", () => showArea(a)); }
+  }
+}
+if ($("#area")) $("#area").onchange = (e) => showArea(+e.target.value);
+await showArea(-1);
 document.addEventListener("click", (e) => { const a = e.target.closest("[data-open]"); if (a) openLoc(L[a.dataset.open]); });
 
 // "Show flow for OwnerDetailComponent" / "Show trace for GET /x" from the editor
@@ -290,7 +303,8 @@ export function renderDiagramMarkdown(m: DiagramModel): string {
     m.frontend && `**Frontend:** ${m.frontend.framework}, ${m.frontend.components} screens, ${m.frontend.matched}/${m.frontend.calls} calls matched`,
     `**Problems:** ${m.problems.length || "none"}`,
   ].filter(Boolean);
-  out.push(stats.join("  \n"), "", "## App map", "", "```mermaid", m.map, "```", "");
+  out.push(stats.join("  \n"), "", m.areas.length ? "## App map (overview)" : "## App map", "", "```mermaid", m.map, "```", "");
+  for (const a of m.areas) out.push(`<details><summary><b>${esc(a.name)}</b> · ${a.endpoints} endpoints${a.problems ? ` · ✗ ${a.problems}` : ""}</summary>`, "", "```mermaid", a.map, "```", "", "</details>", "");
   if (m.problems.length) {
     out.push("## Problems", "");
     for (const p of m.problems) out.push(`- **${p.kind === "drift" ? "No backend route" : "Broken wiring"}:** \`${p.title}\`${p.where ? ` (\`${p.where}\`)` : ""}. ${p.detail}`);

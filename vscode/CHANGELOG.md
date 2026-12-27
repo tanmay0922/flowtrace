@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- Big projects open fast: the app map is split into areas you click into, instead of one map that never finished drawing
+- Several calls on one line (`fetch(a); fetch(b)`) are kept apart; before, the last one replaced the others
+- Calls that can't be checked are no longer drawn in red as missing routes
+- Django: `[*app_urls]`, `include(module.urls)`, url helpers, and apps named `build` are read
+- Spring Boot: paths built from constants (`BASE + "/info"`)
+- Next.js: routes in folders called `public`, handlers re-exported from another file
+- Frontend: service base classes, axios clients made in a constructor, TypeScript enums of URLs, Angular `httpResource`
+
 ## 0.2.0
 
 - Next.js API routes as a backend (`app/**/route.ts`, `pages/api`), followed down to Prisma tables

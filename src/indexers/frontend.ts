@@ -34,6 +34,8 @@ export interface ApiCall {
   wrapper?: true;
   /** Answered by a file in public/, not by the backend. */
   asset?: true;
+  /** The URL is edited (`url = url.replace(…)`, `url += id`) in a way that isn't followed. */
+  approximate?: true;
 }
 
 export type UnitKind = "component" | "service" | "hook" | "function" | "class";
@@ -84,12 +86,12 @@ interface FileCtx {
 }
 
 /** `param`: the variable is a parameter of a function around the call, so its callers know the value. */
-type Part = { lit: string } | { v: string; param?: boolean };
+type Part = { lit: string; /** the code goes on to change this value */ changed?: boolean } | { v: string; param?: boolean };
 interface Draft { client: ApiCall["client"]; method: ApiCall["method"]; methodParam?: boolean; parts: Part[]; urlNode: SyntaxNode; typeArgs?: string }
 type Verb = { method: ApiCall["method"]; param?: boolean };
 
 const HTTP_VERBS = new Set(["get", "post", "put", "patch", "delete", "head", "options"]);
-const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|playwright|docs|scripts|tools|public|static)\//;
+const SKIP_FILE = /(\.spec|\.test|\.stories|\.d)\.[jt]sx?$|(^|\/)(e2e|cypress|__tests__|__mocks__|playwright)\/|^((?!(src|app|pages|components|lib|features)\/)[^/]+\/)*(docs|scripts|tools|public|static)\//;
 
 export const indexFrontend = (rootDir: string, opts: { exclude?: string[] } = {}): Promise<FrontendIndex> => withTrees(() => indexFrontendFiles(rootDir, opts));
 
@@ -114,6 +116,8 @@ async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] })
 
   // fetch('/locales/en.json') is served from public/
   const assets = all.filter((f) => /(^|\/)public\//.test(f)).map((f) => f.replace(/^(.*\/)?public\//, "/"));
+  // Angular serves src/assets at /assets
+  for (const c of ix.apiCalls) if (c.method === "GET" && /^(\.?\/)?assets\/[^?]*\.\w+(\?|$)/.test(c.url)) c.asset = true;
   for (const c of assets.length ? ix.apiCalls : []) {
     const p = c.url.replace(/^\{[^}]*\}(?=\/)/, "").split(/[?#]/)[0];
     if (!p.startsWith("/") || !/\.\w+$/.test(p)) continue;
@@ -206,6 +210,10 @@ async function parseFile(root: string, file: string, allFiles: string[], aliases
       const n = decl.childForFieldName("name")?.text;
       if (n) { ctx.topLevel.set(n, decl); if (isExport) ctx.exports.set(n, n); }
     }
+    if (decl.type === "enum_declaration") {
+      const n = decl.childForFieldName("name")?.text;
+      if (n) { ctx.topLevel.set(n, decl); if (isExport) ctx.exports.set(n, n); }
+    }
     if (decl.type === "class_declaration" || decl.type === "abstract_class_declaration") {
       const ci = readClass(decl, stmt);
       ctx.classes.set(ci.name, ci);
@@ -232,6 +240,14 @@ function readClass(decl: SyntaxNode, outer: SyntaxNode): ClassInfo {
       const n = m.childForFieldName("name")?.text;
       if (!n) continue;
       if (n === "constructor") {
+        // this.client = axios.create(…)
+        for (const st of m.childForFieldName("body")?.namedChildren ?? []) {
+          const a = st.type === "expression_statement" ? st.namedChildren[0] : undefined;
+          const left = a?.type === "assignment_expression" ? a.childForFieldName("left") : undefined;
+          if (left?.type !== "member_expression" || left.childForFieldName("object")?.type !== "this") continue;
+          const fn = left.childForFieldName("property")!.text;
+          if (!fields.get(fn)?.value) fields.set(fn, { value: a!.childForFieldName("right") ?? undefined, type: fields.get(fn)?.type });
+        }
         // constructor(private http: HttpClient) parameter properties
         for (const p of m.childForFieldName("parameters")?.namedChildren ?? []) {
           const hasMod = p.namedChildren.some((c) => c.type === "accessibility_modifier" || c.type === "readonly");
@@ -311,6 +327,8 @@ interface Scope {
   bind?: Map<string, Bound | undefined>;
   /** Scope of the function this one is written in (a callback inside a hook). */
   outer?: Scope;
+  /** Arguments collected by a rest parameter: (base, ...ids) */
+  rest?: { name: string; args: Bound[] };
 }
 interface Callee { fn: SyntaxNode; scope: Scope; key: string }
 const MAX_HOPS = 6;
@@ -378,7 +396,9 @@ class Indexer {
       for (const n of walk(r)) {
         if (n.type !== "call_expression") continue;
         const scope: Scope = { ctx, cls, fn: fieldsOnly ? undefined : fn, at: n.startIndex };
-        const drafts = this.draftsAt(n, scope);
+        // the same request reached along two paths through a wrapper is still one request
+        const same = new Set<string>();
+        const drafts = this.draftsAt(n, scope).filter((d) => { const k = `${d.method} ${renderParts(d.parts).url}`; return !same.has(k) && !!same.add(k); });
         if (drafts.length) {
           for (const d of drafts) {
             const api = this.toApiCall(d, n, ctx, id);
@@ -445,6 +465,14 @@ class Indexer {
       before += "{}";
     }
     return false;
+  }
+
+  private restArgs(fn: SyntaxNode, call: SyntaxNode, s: Scope): Scope["rest"] {
+    const params = (fn.childForFieldName("parameters")?.namedChildren ?? []).filter((c) => c.type !== "comment");
+    const last = params.at(-1) && readParam(params.at(-1)!).pattern;
+    const args = (call.childForFieldName("arguments")?.namedChildren ?? []).filter((a) => a.type !== "comment");
+    if (last?.type !== "rest_pattern" || args.some((a) => a.type === "spread_element")) return;
+    return { name: last.namedChildren[0]?.text ?? "", args: args.slice(params.length - 1).map((node) => ({ node, scope: s })) };
   }
 
   private bindArgs(fn: SyntaxNode, call: SyntaxNode, s: Scope): Map<string, Bound | undefined> {
@@ -592,10 +620,10 @@ class Indexer {
       // this.api.get(): a field that is typed or initialised
       const o = value.childForFieldName("object")!, name = value.childForFieldName("property")!.text;
       if (o.type === "this" && s.cls) {
-        const field = s.cls.fields.get(name);
-        const c = field?.type && this.classNamed(field.type.replace(/<.*$/s, "").trim(), s.ctx);
+        const field = this.fieldOf(s.ctx, s.cls, name);
+        const c = field?.type && this.classNamed(field.type.replace(/<.*$/s, "").trim(), field.ctx);
         if (c) return this.classFn(c.ctx, c.cls, prop, depth);
-        return field?.value && this.memberFn(field.value, prop, { ctx: s.ctx, cls: s.cls }, depth + 1);
+        return field?.value && this.memberFn(field.value, prop, { ctx: field.ctx, cls: field.cls }, depth + 1);
       }
       return;
     }
@@ -620,13 +648,24 @@ class Indexer {
     const cls = r?.ctx.classes.get(r.name);
     return cls && { ctx: r!.ctx, cls };
   }
+  /** A field of this class or of one it extends. */
+  private fieldOf(ctx: FileCtx, cls: ClassInfo, name: string, depth = 0): { value?: SyntaxNode; type?: string; ctx: FileCtx; cls: ClassInfo } | undefined {
+    const own = cls.fields.get(name);
+    if (own) return { ...own, ctx, cls };
+    const up = depth < 6 ? this.baseClass(ctx, cls) : undefined;
+    return up && this.fieldOf(up.ctx, up.cls, name, depth + 1);
+  }
+  private baseClass(ctx: FileCtx, cls: ClassInfo) {
+    const base = /\bextends\s+(\w+)/.exec(cls.node.text.slice(0, 300).split("{")[0])?.[1];
+    return base ? this.classNamed(base, ctx) : undefined;
+  }
+
   private classFn(ctx: FileCtx, cls: ClassInfo, prop: string, depth: number): Callee | undefined {
     const m = cls.methods.get(prop);
     if (m) return { fn: m, scope: { ctx, cls, fn: m }, key: fnKey(ctx, m) };
     const f = cls.fields.get(prop)?.value;
     if (f) return this.asFunction(f, { ctx, cls }, depth + 1);
-    const base = /\bextends\s+(\w+)/.exec(cls.node.text.slice(0, 300).split("{")[0])?.[1];
-    const up = base && depth < 6 ? this.classNamed(base, ctx) : undefined;
+    const up = depth < 6 ? this.baseClass(ctx, cls) : undefined;
     return up && this.classFn(up.ctx, up.cls, prop, depth + 1);
   }
 
@@ -702,13 +741,22 @@ class Indexer {
     return { method: "UNKNOWN" };
   }
 
+  /** One id per call: a line may hold several (`fetch(a); fetch(b)`), and so may one position (a wrapper that makes two requests). */
+  private callId(at: string): string {
+    const n = (this.idsUsed.get(at) ?? 0) + 1;
+    this.idsUsed.set(at, n);
+    return n === 1 ? at : `${at}#${n}`;
+  }
+  private idsUsed = new Map<string, number>();
+
   private toApiCall(d: Draft, call: SyntaxNode, ctx: FileCtx, unitId: string): ApiCall {
     const { url, unresolved } = renderParts(d.parts);
     const line = call.startPosition.row + 1;
     const arg = call.childForFieldName("arguments")?.namedChildren[0] ?? d.urlNode;
     return {
-      id: `${ctx.file}:${line}`, method: d.method, url, urlExpr: arg.text.replace(/\s+/g, " ").slice(0, 160), client: d.client,
+      id: this.callId(`${ctx.file}:${line}:${call.startPosition.column + 1}`), method: d.method, url, urlExpr: arg.text.replace(/\s+/g, " ").slice(0, 160), client: d.client,
       loc: { file: ctx.file, line }, unitId, responseType: call.childForFieldName("type_arguments")?.text.replace(/^<|>$/g, "") || undefined, unresolved,
+      ...(d.parts.some((p) => "lit" in p && p.changed) ? { approximate: true } : {}),
     };
   }
 
@@ -736,6 +784,13 @@ class Indexer {
       if (!key || !/string$/.test(key.type) || !/^["'`]\//.test(key.text)) return;
       client = "fetch"; urlNode = key;
       method = /mutation/.test(s.ctx.imports.get(fnExpr.text)!.from) ? "UNKNOWN" : "GET";
+    } else if (fnExpr.type === "identifier" && s.ctx.imports.get(fnExpr.text)?.from === "@angular/common/http" && s.ctx.imports.get(fnExpr.text)!.imported === "httpResource") {
+      // httpResource(() => `/api/x/${id()}`), httpResource(() => ({ url, method }))
+      const made = args[0] && fnNode(args[0]) ? returned(fnNode(args[0])!) : [];
+      const val = made.find((r) => r.type === "object" || /string$/.test(r.type)) ?? made.find((r) => !/^(undefined|null)$/.test(r.text));
+      if (!val) return;
+      client = "angular-http"; method = "GET";
+      if (val.type === "object") { urlNode = objProp(val, "url"); verb = this.verbOf(val, s); } else urlNode = val;
     } else if (fnExpr.type === "member_expression") {
       const obj = fnExpr.childForFieldName("object")!;
       const prop = fnExpr.childForFieldName("property")?.text ?? "";
@@ -766,10 +821,10 @@ class Indexer {
     if (depth > 4) return;
     // this.http
     if (obj.type === "member_expression" && obj.childForFieldName("object")?.type === "this" && s.cls) {
-      const f = s.cls.fields.get(obj.childForFieldName("property")!.text);
+      const f = this.fieldOf(s.ctx, s.cls, obj.childForFieldName("property")!.text);
       if (!f) return;
       if (f.type?.includes("HttpClient") || /inject\(\s*HttpClient\s*\)/.test(f.value?.text ?? "")) return { client: "angular-http", base: [] };
-      if (f.value && /axios/.test(f.value.text)) return this.axiosFromValue(f.value, { ctx: s.ctx, cls: s.cls }, depth);
+      if (f.value && (/axios/.test(f.value.text) || /^create\(/.test(f.value.text))) return this.axiosFromValue(f.value, { ctx: f.ctx, cls: f.cls }, depth);
       return;
     }
     if (obj.type !== "identifier") return;
@@ -789,15 +844,23 @@ class Indexer {
     return;
   }
 
+  /** baseURL of axios.create({ baseURL }). A constructor parameter is not something the caller of get() can fill in. */
+  private baseOf(create: SyntaxNode, s: Scope): Part[] {
+    const cfg = create.childForFieldName("arguments")?.namedChildren[0];
+    const node = cfg?.type === "object" ? objProp(cfg, "baseURL") : undefined;
+    if (node) return this.evalStr(node, s, 0).map(noParam);
+    return cfg?.type === "object" && cfg.namedChildren.some((c) => c.type === "shorthand_property_identifier" && c.text === "baseURL") ? [{ v: "baseURL" }] : [];
+  }
+
   private axiosFromValue(v: SyntaxNode, s: Scope, depth: number): { client: "axios"; base: Part[] } | undefined {
     if (v.type === "call_expression") {
       const f = v.childForFieldName("function");
+      const named = f?.type === "identifier" ? s.ctx.imports.get(f.text) : undefined;
+      if (named?.from === "axios" && named.imported === "create") return { client: "axios", base: this.baseOf(v, s) };
       if (f?.type === "member_expression" && f.childForFieldName("property")?.text === "create") {
         const objExpr = f.childForFieldName("object")!;
         if (!this.httpClientKind(objExpr, s, depth + 1)) return;
-        const cfg = v.childForFieldName("arguments")?.namedChildren[0];
-        const baseNode = cfg?.type === "object" ? objProp(cfg, "baseURL") : undefined;
-        return { client: "axios", base: baseNode ? this.evalStr(baseNode, s, 0) : [] };
+        return { client: "axios", base: this.baseOf(v, s) };
       }
     }
     if (v.type === "identifier") return this.httpClientKind(v, s, depth + 1) as { client: "axios"; base: Part[] } | undefined;
@@ -820,7 +883,7 @@ class Indexer {
           pos = sub.endIndex;
         }
         out.push({ lit: s.ctx.src.slice(pos, n.endIndex - 1) });
-        return out.filter((p) => !("lit" in p) || p.lit);
+        return out.filter((p) => !("lit" in p) || p.lit || p.changed);
       }
       case "parenthesized_expression": return this.evalStr(n.namedChildren[0], s, depth + 1);
       case "as_expression": case "non_null_expression": case "satisfies_expression":
@@ -830,7 +893,11 @@ class Indexer {
         if (op === "??" || op === "||") {
           // process.env.BASE ?? "": the real value if it's known, else the written default
           const left = this.evalStr(n.childForFieldName("left"), s, depth + 1);
-          return left.every((p) => "lit" in p) ? left : this.evalStr(n.childForFieldName("right"), s, depth + 1);
+          if (left.every((p) => "lit" in p)) return left;
+          const right = this.evalStr(n.childForFieldName("right"), s, depth + 1);
+          // `${id ?? ""}` is still an id; only a base URL is meant to be empty by default
+          const empty = right.every((p) => "lit" in p && !p.lit);
+          return empty && !/env\b|url|base|host|origin|prefix|domain|server|api/i.test(n.childForFieldName("left")!.text) ? left : right;
         }
         if (op !== "+") return [{ v: n.text }];
         return [...this.evalStr(n.childForFieldName("left"), s, depth + 1), ...this.evalStr(n.childForFieldName("right"), s, depth + 1)];
@@ -852,7 +919,7 @@ class Indexer {
         // getApiUrl(url), buildPath(path, params): use what the helper returns
         const callee = this.resolveCallee(n.childForFieldName("function")!, s, 0);
         if (callee) {
-          const scope: Scope = { ...callee.scope, bind: this.bindArgs(callee.fn, n, s) };
+          const scope: Scope = { ...callee.scope, bind: this.bindArgs(callee.fn, n, s), rest: this.restArgs(callee.fn, n, s) };
           const best = pickText(returned(callee.fn).map((r) => this.evalStr(r, { ...scope, at: r.startIndex }, depth + 1)));
           if (best) return best;
         }
@@ -897,9 +964,17 @@ class Indexer {
       if (!v || v === "missing" || v === "param") return v === "param" ? [{ v: list.text, param: true }] : undefined;
       list = unwrap(v.node); scope = v.scope;
     }
-    if (list.type !== "array" || list.namedChildren.some((c) => c.type === "spread_element")) return;
+    if (list.type !== "array") return;
     const out: Part[] = [];
-    list.namedChildren.forEach((item, i) => {
+    // [base, ...ids] and [base, ...ids.map(encode)] when we know which arguments ids collected
+    const items: Bound[] = [];
+    for (const c of list.namedChildren) {
+      if (c.type !== "spread_element") { items.push({ node: c, scope }); continue; }
+      const from = /^\.\.\.\s*(\w+)(\.map\(|$)/.exec(c.text)?.[1];
+      if (!from || scope.rest?.name !== from) return;
+      items.push(...scope.rest.args);
+    }
+    items.forEach(({ node: item, scope }, i) => {
       if (i && sep) out.push({ lit: sep });
       const ret = each && returned(each)[0];
       const name = each && readParam(each.childForFieldName("parameter") ?? each.childForFieldName("parameters")?.namedChildren[0] ?? each).pattern?.text;
@@ -914,8 +989,8 @@ class Indexer {
     const prop = n.childForFieldName("property")?.text ?? "";
     // this.field
     if (obj.type === "this" && s.cls) {
-      const f = s.cls.fields.get(prop);
-      if (f?.value) return this.evalStr(f.value, { ctx: s.ctx, cls: s.cls }, depth + 1);
+      const f = this.fieldOf(s.ctx, s.cls, prop);
+      if (f?.value) return this.evalStr(f.value, { ctx: f.ctx, cls: f.cls }, depth + 1).map(noParam);
       return [{ v: prop }];
     }
     // process.env.X / import.meta.env.X
@@ -923,6 +998,15 @@ class Indexer {
       const val = this.env[prop];
       if (val !== undefined) { this.usedEnv[prop] = val; return [{ lit: val }]; }
       return [{ v: prop }];
+    }
+    // ApiEndpoints.user_list from a TypeScript enum
+    if (obj.type === "identifier") {
+      const e = s.ctx.topLevel.get(obj.text) ?? this.resolveImport(s.ctx, obj.text)?.node;
+      if (e?.type === "enum_declaration") {
+        const m = e.childForFieldName("body")?.namedChildren.find((c) => c.type === "enum_assignment" && unquoteJs(c.childForFieldName("name")!.text) === prop);
+        const v = m?.childForFieldName("value");
+        return v ? this.evalStr(v, { ctx: s.ctx }, depth + 1) : [{ v: varName(n.text) }];
+      }
     }
     // environment.X (Angular) or any imported/top-level object literal constant
     if (obj.type === "identifier") {
@@ -944,8 +1028,29 @@ class Indexer {
     const v = this.valueOf(n, s);
     if (v === "param") return [{ v: n.text, param: true }];
     if (!v || v === "missing") return [{ v: n.text }];
-    return this.evalStr(v.node, v.scope, depth + 1);
+    const parts = this.evalStr(v.node, v.scope, depth + 1);
+    return this.reassigned(n, s.ctx.file) ? [...parts, { lit: "", changed: true }] : parts;
   }
+
+  /** `url += id` or `url = url.replace(…)` in the same function. Adding a query string doesn't count. */
+  private reassigned(id: SyntaxNode, file: string): boolean {
+    const fn = enclosingFn(id);
+    if (!fn) return false;
+    const key = `${file}:${fn.startIndex}:${fn.endIndex}:${id.text}`;
+    const hit = this.reassignCache.get(key);
+    if (hit !== undefined) return hit;
+    let found = false;
+    for (const n of walk(fn)) {
+      if (n.type !== "assignment_expression" && n.type !== "augmented_assignment_expression") continue;
+      if (n.childForFieldName("left")?.text !== id.text) continue;
+      const right = n.childForFieldName("right")!.text;
+      if (n.type === "augmented_assignment_expression" ? /^["'`][?&]/.test(right) : new RegExp(`^(\`\\$\\{${id.text}\\}[?&]|${id.text}\\s*\\+\\s*["'\`][?&])`).test(right)) continue;
+      found = true; break;
+    }
+    this.reassignCache.set(key, found);
+    return found;
+  }
+  private reassignCache = new Map<string, boolean>();
 
   /** Last `const/let name = value` in the enclosing function before the call. */
   private lookupLocal(name: string, s: Scope): SyntaxNode | undefined {
@@ -1016,7 +1121,7 @@ class Indexer {
       if (obj.type === "this" && s.cls?.methods.has(prop)) return `${s.ctx.file}#${s.cls.name}.${prop}`;
       // this.ownerService.getOwnerById()
       if (obj.type === "member_expression" && obj.childForFieldName("object")?.type === "this" && s.cls) {
-        const field = s.cls.fields.get(obj.childForFieldName("property")!.text);
+        const field = this.fieldOf(s.ctx, s.cls, obj.childForFieldName("property")!.text);
         const typeName = field?.type?.replace(/<.*$/, "").trim() ?? field?.value?.text.match(/^inject\(\s*([A-Za-z0-9_]+)/)?.[1];
         if (typeName) return this.classMethodId(s.ctx, typeName, prop);
       }
@@ -1105,6 +1210,8 @@ function unwrap(n: SyntaxNode): SyntaxNode {
 }
 
 /** `x`, `x = 1`, `x: T = 1`, `{ a, b = 2 }: Opts = {}` */
+const noParam = (p: Part): Part => ("lit" in p ? p : { v: p.v });
+
 function readParam(p: SyntaxNode): { pattern?: SyntaxNode; dflt?: SyntaxNode } {
   if (p.type === "assignment_pattern") return { pattern: p.childForFieldName("left") ?? undefined, dflt: p.childForFieldName("right") ?? undefined };
   if (p.type === "required_parameter" || p.type === "optional_parameter") return { pattern: p.childForFieldName("pattern") ?? undefined, dflt: p.childForFieldName("value") ?? undefined };

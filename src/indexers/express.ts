@@ -120,7 +120,7 @@ export class ExpressIndexer {
     return {
       version: 1, framework: "express", root: this.root, indexedAt: new Date().toISOString(),
       files: [...this.usedFiles].sort(),
-      unreachable: this.unreachable,
+      unreachable: this.unreachable, generator: this.generator(),
       endpoints: [...byId.values()].sort((a, b) => a.path.localeCompare(b.path) || a.method.localeCompare(b.method)),
       nodes: [...this.nodes.values()], edges: this.edges, warnings: [...new Set(this.warnings)],
     };
@@ -390,10 +390,20 @@ export class ExpressIndexer {
   }
 
   /** What `import { name } from file` gives you, following re-exports and barrels. */
+  /** Libraries that turn models into REST routes while the server starts. */
+  private generator(): string | undefined {
+    for (const m of this.mods.values()) for (const r of m.requires.values()) if (/^(finale-rest|epilogue|express-restify-mongoose|json-server|sequelize-restful|sequelize-crud-router|express-crud-router|@adminjs\/express|swagger-tools|express-openapi|express-openapi-validator|exegesis-express|openapi-backend)$/.test(r.spec)) return r.spec;
+    return;
+  }
+
   protected exported(file: string | undefined, name: string | undefined, depth = 0): { m: Mod; node: SyntaxNode } | undefined {
     const t = file ? this.mods.get(file) : undefined;
     if (!t || depth > 6) return;
-    if (!name || name === "default") return t.defaultExport ? { m: t, node: t.defaultExport } : undefined;
+    if (!name || name === "default") {
+      if (t.defaultExport) return { m: t, node: t.defaultExport };
+      const re = t.reexports.get("default"); // export { default } from './x'
+      return re ? this.exported(re.file, re.member, depth + 1) : t.exports.has("default") ? { m: t, node: t.exports.get("default")! } : undefined;
+    }
     const own = t.exports.get(name) ?? t.functions.get(name);
     if (own) return { m: t, node: own };
     const re = t.reexports.get(name);
