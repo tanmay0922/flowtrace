@@ -144,6 +144,11 @@ export class LabelService extends Labels {
 }
 export const tokens = () => axios.get(Api.tokens);
 export const note = (id: number) => axios.patch(apiUrl(Api.notes, id));
+const labelPath = (id: string, sub?: string) => { const p = \`/api/labels/\${id}\`; return sub ? \`\${p}/\${sub}\` : p; };
+export const drop = (id: string) => axios.delete(labelPath(id));
+const keyOf = (src: string) => { if (!src) return ""; return src.split("/").pop(); };
+export const dropBySrc = (src: string) => axios.delete(\`/api/labels/\${keyOf(src)}/\`);
+export const script = () => fetch("/js/widget.umd.cjs");
 export const search = (q: string) => { let url = "/api/notes"; if (q) url += "?q=" + q; return axios.get(url); };`,
     "web/src/entity-url.ts": 'export const entityUrl = (base: string, ...ids: (string | number)[]) => [base, ...ids.map((p) => encodeURIComponent(p))].join("/");',
     "web/src/enum.ts": `export enum Api { tokens = "/api/user/tokens", notes = "notes/" }
@@ -152,7 +157,7 @@ export function apiUrl(endpoint: Api, pk?: any) { let url = endpoint; if (!url.s
     const be = await indexBackend(path.join(root, "api")), fe = await indexFrontendOnly(path.join(root, "web"));
     const ls = linkCalls(fe, be);
     assert.deepEqual(show(ls).map((s) => s.replace(/\{(baseURL|serverApiUrl)\}\/?/, "/")).sort(), [
-      "DELETE /api/labels/{id} -> DELETE /api/labels/{id}", "GET /api/hooks/{id}/ -> GET /api/hooks/{id}", "GET /api/labels -> GET /api/labels", "GET /api/notes -> GET /api/notes", "GET /api/removed/ -> MISSING",
+      "DELETE /api/labels/{id} -> DELETE /api/labels/{id}", "DELETE /api/labels/{id} -> DELETE /api/labels/{id}", "DELETE /api/labels/{keyOf}/ -> DELETE /api/labels/{id}", "GET /js/widget.umd.cjs -> ?", "GET /api/hooks/{id}/ -> GET /api/hooks/{id}", "GET /api/labels -> GET /api/labels", "GET /api/notes -> GET /api/notes", "GET /api/removed/ -> MISSING",
       "GET /api/user/tokens -> GET /api/user/tokens", "PATCH /api/hooks/{id}/ -> PATCH /api/hooks/{id}", "PATCH notes/ -> ?",
     ].sort());
     assert.equal(ls.filter(isDrift).length, 1);
@@ -167,5 +172,28 @@ test("Express: a library that generates routes turns \"missing\" into \"can't te
   }, async (root) => {
     const { frontend, backend } = await indexProject(root);
     assert.deepEqual(show(linkCalls(frontend!, backend!)), ["GET /api/Products -> ?", "GET /api/me -> GET /api/me"]);
+  });
+});
+
+test("monorepo: each app's own @/ alias, and shared workspace packages", async () => {
+  await project({
+    "package.json": '{"workspaces":["apps/*","packages/*"]}',
+    "apps/api/package.json": '{"name":"api","dependencies":{"express":"5.0.0"}}',
+    "apps/api/server.js": 'const express = require("express"); const app = express(); app.get("/api/a", (q, r) => r.end()); app.get("/api/b", (q, r) => r.end()); app.get("/api/c", (q, r) => r.end()); app.listen(1);',
+    "apps/web/package.json": '{"name":"web","dependencies":{"react":"19.0.0","axios":"1.0.0"}}',
+    "apps/web/tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}',
+    "apps/web/src/http.ts": 'import axios from "axios"; export const http = axios.create({ baseURL: "/api" });',
+    "apps/web/src/Page.tsx": 'import { http } from "@/http"; import { getC } from "@acme/client"; export function Page() { http.get("/a"); getC(); return <p/>; }',
+    "apps/admin/package.json": '{"name":"admin","dependencies":{"react":"19.0.0"}}',
+    "apps/admin/tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./app/*"]}}}',
+    "apps/admin/app/http.ts": 'import axios from "axios"; export const http = axios.create({ baseURL: "/api" });',
+    "apps/admin/app/Page.tsx": 'import { http } from "@/http"; export function Admin() { http.get("/b"); return <p/>; }',
+    "packages/client/package.json": '{"name":"@acme/client"}',
+    "packages/client/src/index.ts": 'export const getC = () => fetch("/api/c");',
+  }, async (root) => {
+    const { frontend, backend } = await indexProject(root);
+    assert.deepEqual(show(linkCalls(frontend!, backend!)), ["GET /api/a -> GET /api/a", "GET /api/b -> GET /api/b", "GET /api/c -> GET /api/c"]);
+    const page = frontend!.units.find((u) => u.name === "Page")!;
+    assert.ok(page.calls.some((c) => c.endsWith("#getC")), "the screen reaches the shared package");
   });
 });

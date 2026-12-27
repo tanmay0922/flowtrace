@@ -103,11 +103,11 @@ async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] })
   const srcFiles = all.filter((f) => /\.(ts|tsx|js|jsx|mjs)$/.test(f) && !SKIP_FILE.test(f) && !/\.config\.[jt]s$/.test(f));
 
   const env = await readDotEnv(root, all);
-  const aliases = await readPathAliases(root);
+  const imports = await readImportRules(root, all);
 
   const files = new Map<string, FileCtx>();
   for (const f of srcFiles) {
-    try { files.set(f, await parseFile(root, f, srcFiles, aliases)); }
+    try { files.set(f, await parseFile(root, f, srcFiles, imports)); }
     catch (e) { if (exclude.has(f)) continue; warnings.push(`parse failed: ${f} (${(e as Error).message})`); }
   }
 
@@ -147,7 +147,7 @@ async function indexFrontendFiles(rootDir: string, opts: { exclude?: string[] })
 /* Parsing                                                             */
 /* ------------------------------------------------------------------ */
 
-async function parseFile(root: string, file: string, allFiles: string[], aliases: [string, string][]): Promise<FileCtx> {
+async function parseFile(root: string, file: string, allFiles: string[], imports: ImportRules): Promise<FileCtx> {
   const src = await readFile(path.join(root, file), "utf8");
   const lang: Lang = file.endsWith(".ts") ? "typescript" : "tsx"; // tsx grammar also parses js/jsx
   const rootNode = await parseSource(lang, src);
@@ -156,7 +156,7 @@ async function parseFile(root: string, file: string, allFiles: string[], aliases
   for (const stmt of rootNode.namedChildren) {
     if (stmt.type === "import_statement") {
       const source = stmt.childForFieldName("source")?.text.replace(/^["']|["']$/g, "") ?? "";
-      const from = resolveModule(file, source, allFiles, aliases);
+      const from = resolveModule(file, source, allFiles, imports);
       const clause = stmt.namedChildren.find((c) => c.type === "import_clause");
       if (!clause) continue;
       for (const c of clause.namedChildren) {
@@ -175,7 +175,7 @@ async function parseFile(root: string, file: string, allFiles: string[], aliases
     const isExport = stmt.type === "export_statement";
     const from = isExport ? stmt.childForFieldName("source") : undefined;
     if (from) {
-      const target = resolveModule(file, unquoteJs(from.text), allFiles, aliases);
+      const target = resolveModule(file, unquoteJs(from.text), allFiles, imports);
       const clause = stmt.namedChildren.find((c) => c.type === "export_clause");
       if (!clause) ctx.stars.push(target);
       for (const spec of clause?.namedChildren ?? []) {
@@ -261,15 +261,43 @@ function readClass(decl: SyntaxNode, outer: SyntaxNode): ClassInfo {
   return { name, node: decl, decorators, fields, methods };
 }
 
-function resolveModule(fromFile: string, spec: string, allFiles: string[], aliases: [string, string][]): string {
-  let target: string | undefined;
-  if (spec.startsWith(".")) target = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), spec));
-  else for (const [prefix, repl] of aliases) if (spec.startsWith(prefix)) { target = path.posix.normalize(repl + spec.slice(prefix.length)); break; }
-  if (!target) return spec; // package import, e.g. "axios"
-  const exts = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
+/** What a bare import such as "@/lib/api" or "@acme/services" means. In a monorepo every app has its own rules. */
+interface ImportRules { aliases: { dir: string; list: [string, string][] }[]; packages: [string, string][] }
+
+async function readImportRules(root: string, all: string[]): Promise<ImportRules> {
+  const dirOf = (f: string) => (f.includes("/") ? path.posix.dirname(f) : "");
+  const aliases: ImportRules["aliases"] = [];
+  for (const dir of new Set(["", ...all.filter((f) => /(^|\/)(tsconfig(\.app)?|jsconfig)\.json$/.test(f)).map(dirOf)])) {
+    const list = await readPathAliases(path.join(root, dir));
+    if (list.length) aliases.push({ dir, list: list.map(([from, to]) => [from, path.posix.normalize(path.posix.join(dir, to))]) });
+  }
+  const packages: [string, string][] = [];
+  for (const f of all.filter((f) => /\/package\.json$/.test(f))) {
+    try { const { name } = JSON.parse(await readFile(path.join(root, f), "utf8")); if (typeof name === "string") packages.push([name, dirOf(f)]); } catch { /* not ours to report */ }
+  }
+  return { aliases: aliases.sort((a, b) => b.dir.length - a.dir.length), packages };
+}
+
+function resolveModule(fromFile: string, spec: string, allFiles: string[], rules: ImportRules): string {
   const known = asSet(allFiles);
-  for (const e of exts) if (known.has(target + e)) return target + e;
-  return target;
+  const onDisk = (t: string) => ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"].map((e) => t + e).find((x) => known.has(x));
+  if (spec.startsWith(".")) { const t = path.posix.normalize(path.posix.join(path.posix.dirname(fromFile), spec)); return onDisk(t) ?? t; }
+  let guess: string | undefined;
+  for (const { dir, list } of rules.aliases) { // the closest tsconfig first
+    if (dir && !fromFile.startsWith(dir + "/")) continue;
+    const hit = list.find(([prefix]) => spec.startsWith(prefix));
+    if (!hit) continue;
+    const t = path.posix.normalize(hit[1] + spec.slice(hit[0].length));
+    const found = onDisk(t);
+    if (found) return found;
+    guess ??= t;
+  }
+  for (const [name, dir] of rules.packages) {
+    if (spec !== name && !spec.startsWith(name + "/")) continue;
+    const sub = spec.slice(name.length + 1);
+    for (const t of sub ? [`${dir}/${sub}`, `${dir}/src/${sub}`] : [`${dir}/src`, `${dir}/src/index`, `${dir}`, `${dir}/lib`]) { const found = onDisk(t); if (found) return found; }
+  }
+  return guess ?? spec; // a package from npm, e.g. "axios"
 }
 
 const sets = new WeakMap<string[], Set<string>>();
@@ -879,7 +907,10 @@ class Indexer {
         let pos = n.startIndex + 1;
         for (const sub of n.namedChildren.filter((c) => c.type === "template_substitution")) {
           out.push({ lit: s.ctx.src.slice(pos, sub.startIndex) });
-          out.push(...this.evalStr(sub.namedChildren[0], s, depth + 1));
+          let got = this.evalStr(sub.namedChildren[0], s, depth + 1);
+          // `/files/${keyOf(src)}/`: a helper that may return "" still stands for a path segment here
+          if (got.every((p) => "lit" in p && !p.lit) && s.ctx.src[sub.startIndex - 1] === "/" && sub.startIndex - 1 > n.startIndex && /[/`]/.test(s.ctx.src[sub.endIndex])) got = [{ v: varName(sub.namedChildren[0]?.text ?? "?") }];
+          out.push(...got);
           pos = sub.endIndex;
         }
         out.push({ lit: s.ctx.src.slice(pos, n.endIndex - 1) });
@@ -926,6 +957,9 @@ class Indexer {
         return [{ v: varName(n.text) }];
       }
       case "ternary_expression": {
+        // resource ? `${path}/${resource}` : path — an argument that was or wasn't passed decides it
+        const passed = this.wasPassed(n.childForFieldName("condition"), s);
+        if (passed !== undefined) return this.evalStr(n.childForFieldName(passed ? "consequence" : "alternative"), s, depth + 1);
         // cond ? `/api/x/${id}` : '/api/x' — either may be used; take the one that says most
         const best = pickText([n.childForFieldName("consequence"), n.childForFieldName("alternative")].map((x) => this.evalStr(x, s, depth + 1)));
         return best ?? [{ v: varName(n.text) }];
@@ -940,6 +974,17 @@ class Indexer {
       case "number": return [{ lit: n.text }];
       default: return [{ v: varName(n.text) }];
     }
+  }
+
+  /** For a condition that is just a parameter (or its negation): did this caller pass it? undefined = can't tell. */
+  private wasPassed(cond: SyntaxNode | null, s: Scope): boolean | undefined {
+    if (!cond || !s.bind) return;
+    cond = unwrap(cond);
+    if (cond.type === "unary_expression" && cond.text.startsWith("!")) { const r = this.wasPassed(cond.childForFieldName("argument"), s); return r === undefined ? undefined : !r; }
+    if (cond.type !== "identifier" || !s.bind.has(cond.text)) return;
+    const arg = s.bind.get(cond.text);
+    if (!arg || /^(undefined|null|false|""|'')$/.test(arg.node.text)) return false;
+    return /^(string|template_string|object|array|number|true)$/.test(arg.node.type) ? true : undefined;
   }
 
   /** ['/api', id].join('/') and parts.map((p) => `/${p}`).join('') when the array is written out. */

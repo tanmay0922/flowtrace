@@ -8,6 +8,7 @@
 - Django: `[*app_urls]`, `include(module.urls)`, url helpers, and apps named `build` are read
 - Spring Boot: paths built from constants (`BASE + "/info"`)
 - Next.js: routes in folders called `public`, handlers re-exported from another file
+- Monorepos: every app's own `@/` alias and shared workspace packages are followed
 - Frontend: service base classes, axios clients made in a constructor, TypeScript enums of URLs, Angular `httpResource`
 
 ## 0.2.0

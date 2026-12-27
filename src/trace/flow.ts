@@ -59,6 +59,7 @@ export function linkCalls(fe: FrontendIndex, be: FlowGraph): CallLink[] {
     if (l.status === "ambiguous" && be.framework === "next" && l.call.unresolved.length) l.unsure = `base URL not resolved (${l.call.unresolved.join(", ")})`;
     if (l.status !== "unmatched") continue;
     if (l.call.asset) l.unsure = "a static file, not an API call";
+    else if (/^(GET|HEAD|UNKNOWN)$/.test(l.call.method) && /\/[^/]+\.(c?js|mjs|css|map|svg|png|jpe?g|gif|webp|avif|ico|woff2?|ttf|wasm|md|html?|txt|pdf)$/i.test(l.call.url.split(/[?#&]/)[0])) l.unsure = "a static file, not an API call";
     else if (l.call.wrapper) l.unsure = "written inside a wrapper; none of its callers passes a readable URL";
     else if (isExternal(l.call.url, own)) l.unsure = "looks like a third-party URL";
     else if (be.framework === "next" && /^https?:\/\/[^/]*\{/.test(l.call.url)) l.unsure = "the host is only known at run time";
