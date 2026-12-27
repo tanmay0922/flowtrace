@@ -8,6 +8,7 @@
  * - Detects data access: Mongoose models, Sequelize models, Prisma, and raw SQL strings.
  * - Reports broken wiring: requires that point at files that don't exist, routers never mounted.
  */
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseSource, walk, type SyntaxNode, withTrees } from "../parse/treesitter.js";
@@ -116,7 +117,24 @@ export class ExpressIndexer {
 
     this.warnings.unshift(...this.warned.values());
     const byId = new Map<string, Endpoint>();
-    for (const e of this.endpoints) { if (byId.has(e.id)) this.warnings.push(`duplicate route ${e.id}`); byId.set(e.id, e); }
+    for (const e of this.endpoints) {
+      const first = byId.get(e.id);
+      if (!first) { byId.set(e.id, e); continue; }
+      // app.post("/x", check()); app.post("/x", save): the first one passes on with next(), so it is middleware of the second
+      if (this.passesOn.has(first)) {
+        const step = first.handler ? [{ kind: "middleware" as const, className: first.handler.className, method: first.handler.method, methodId: this.edges.find((x) => x.from === `endpoint:${e.id}` && x.kind === "handled_by")?.to, pattern: e.path }] : [];
+        byId.set(e.id, { ...e, before: [...(first.before ?? []), ...step, ...(e.before ?? [])].filter((b, i, all) => all.findIndex((x) => x.className === b.className && x.method === b.method) === i) });
+        const i = this.edges.findIndex((x) => x.from === `endpoint:${e.id}` && x.kind === "handled_by");
+        if (first.handler && i >= 0) this.edges.splice(i, 1);
+        if (!byId.get(e.id)!.before!.length) delete byId.get(e.id)!.before;
+        if (this.passesOn.has(e)) this.passesOn.add(byId.get(e.id)!);
+        continue;
+      }
+      // Express answers with the first one
+      this.warnings.push(`duplicate route ${e.id}: only the first one runs`);
+      const later = this.edges.map((x, i) => (x.from === `endpoint:${e.id}` && x.kind === "handled_by" ? i : -1)).filter((i) => i >= 0)[1];
+      if (later !== undefined) this.edges.splice(later, 1);
+    }
     return {
       version: 1, framework: "express", root: this.root, indexedAt: new Date().toISOString(),
       files: [...this.usedFiles].sort(),
@@ -125,6 +143,9 @@ export class ExpressIndexer {
       nodes: [...this.nodes.values()], edges: this.edges, warnings: [...new Set(this.warnings)],
     };
   }
+
+  /** Routes whose handler takes next(), or can't be read: a later route with the same path may still run. */
+  private passesOn = new Set<Endpoint>();
 
   /* ---------------- parsing ---------------- */
 
@@ -257,6 +278,8 @@ export class ExpressIndexer {
     if (!spec.startsWith(".")) return undefined;
     const base = path.posix.normalize(path.posix.join(path.posix.dirname(from), spec));
     for (const e of ["", ".js", ".ts", ".cjs", ".mjs", ".jsx", ".tsx", "/index.js", "/index.ts", "/index.jsx", "/index.tsx"]) if (this.files.includes(base + e) || this.extra.has(base + e)) return base + e;
+    // there, but not code we read: package.json, a generated or static folder
+    if (["", ".json", ".js", ".ts", ".mjs", ".cjs", ".d.ts", ".node", "/index.js", "/index.ts"].some((e) => existsSync(path.join(this.root, base + e))) || existsSync(path.join(this.root, base.replace(/\.js$/, ".ts")))) return undefined;
     return `!missing:${base}`;
   }
 
@@ -324,7 +347,8 @@ export class ExpressIndexer {
         params: [...appPath.matchAll(/\{(\w+)\}/g)].map((x) => ({ name: x[1], in: "path" as const, required: true })),
         source: "express", confidence: handler ? 0.9 : 0.6, before: before.length ? before : undefined,
       };
-      if (!handler) this.warnings.push(`${e.id}: handler not resolved (${m.file}:${r.line})`);
+      if (!handler && last && this.nameIsMissing(last)) this.warnings.push(`${e.id}: handler not resolved (${m.file}:${r.line})`);
+      if (!handler || last!.node.type === "call_expression" || (handler.node.childForFieldName("parameters")?.namedChildren.filter((x) => x.type !== "comment").length ?? 0) >= 3) this.passesOn.add(e);
       this.endpoints.push(e);
       this.addNode({ id: `endpoint:${e.id}`, kind: "endpoint", name: e.id, loc: { file: m.file, line: r.line }, data: { source: "express" } });
       if (handler) this.edges.push({ from: `endpoint:${e.id}`, to: handler.id, kind: "handled_by", confidence: 0.9, via: "express route" });
@@ -385,8 +409,34 @@ export class ExpressIndexer {
     }
     const res = this.resolveValue(m, node);
     if (res && isFn(res.node)) return this.registerFn(res.m, res.name, res.node);
-    if (!quiet && res === undefined && node.type !== "call_expression") return;
+    // security.isAuthorized(), handle(create): the function that was called, or the project function it wraps
+    if (!quiet && node.type === "call_expression") {
+      for (const a of node.childForFieldName("arguments")?.namedChildren ?? []) {
+        const inner = isFn(a) || a.type === "identifier" || a.type === "member_expression" ? this.handlerFn({ m, node: a, name: h.name }, inlineName, true) : undefined;
+        if (inner) return inner;
+      }
+      const made = this.resolveValue(m, node.childForFieldName("function")!);
+      if (made && isFn(made.node)) return this.registerFn(made.m, made.name, made.node);
+    }
     return;
+  }
+
+  /** True when the code names a handler that isn't there: `books.remove` after remove was deleted from ./books. */
+  private nameIsMissing({ m, node }: { m: Mod; node: SyntaxNode }): boolean {
+    const n = unwrapTs(node);
+    const root = n.type === "member_expression" ? n.childForFieldName("object")! : n;
+    if (root.type !== "identifier") return false;
+    const req = m.requires.get(root.text);
+    if (req) {
+      const t = req.file && !req.file.startsWith("!missing:") ? this.mods.get(req.file) : undefined;
+      if (!t || t.stars.length) return false;
+      if (n.type === "identifier") return !this.exported(t.file, req.member);
+      // a class instance or a computed object may well have it; a plain module says what it exports
+      if (req.member) return !this.exported(t.file, req.member);
+      return !t.defaultExport && (t.exports.size > 0 || t.reexports.size > 0) || t.defaultExport?.type === "object";
+    }
+    if (n.type !== "identifier" || m.functions.has(n.text) || m.locals.has(n.text) || m.classes.has(n.text)) return false;
+    return !new RegExp(`\\b(const|let|var|function|class|import|of)\\b[^;\\n]*\\b${n.text.replace(/\$/g, "\\$")}\\b|[({,]\\s*${n.text.replace(/\$/g, "\\$")}\\s*[,)}]\\s*(=>|\\{)`).test(m.src);
   }
 
   /** What `import { name } from file` gives you, following re-exports and barrels. */

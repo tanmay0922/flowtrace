@@ -7,7 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { renderDiff } from "../src/trace/diff.js";
+import { diffContract, renderDiff } from "../src/trace/diff.js";
 import { verifyChange } from "../src/trace/verify.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -235,4 +235,14 @@ test("verify: a frontend whose calls can't be seen is 'nothing checked', not an 
   git(dir, "commit", "-qam", "graphql");
   const r = await verifyChange(args);
   assert.match(renderDiff(r.diff, r.against), /^\? Nothing was checked: no HTTP calls were found/);
+});
+
+test("diff: two problems that read the same are matched off one by one", () => {
+  const side = (...warnings: string[]) => ({ backend: { version: 1 as const, framework: "express", root: "/", indexedAt: "", endpoints: [], nodes: [], edges: [], warnings } });
+  const [a, b] = ["POST /x: handler not resolved (s.js:4)", "POST /x: handler not resolved (s.js:9)"];
+  const same = diffContract(side(a, b), side(a, b));
+  assert.deepEqual([same.breaks.length, same.preExisting.length], [0, 2]);
+  const more = diffContract(side(a), side(a, b));
+  assert.deepEqual([more.breaks.length, more.preExisting.length], [1, 1]);
+  assert.equal(diffContract(side(a, b), side(b)).fixed.length, 1);
 });

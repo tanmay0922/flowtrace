@@ -115,15 +115,15 @@ export function diffContract(base: Side, head: Side): ContractDiff {
   }
 
   // Same problem before and after? Compare the text, then (for files that moved) the text without folders.
-  const gone = new Map(wiringProblems(base.backend).map((w) => [wiringKey(w), w]));
+  // Without line numbers two problems can read the same, so every one is matched off separately.
+  const gone = wiringProblems(base.backend);
+  const take = (same: (old: string) => boolean): boolean => { const i = gone.findIndex(same); if (i >= 0) gone.splice(i, 1); return i >= 0; };
   const now = wiringProblems(head.backend);
-  const fresh = now.filter((w) => (gone.delete(wiringKey(w)) ? (preExisting.push(wiring(w)), false) : true));
+  const fresh = now.filter((w) => (take((old) => wiringKey(old) === wiringKey(w)) ? (preExisting.push(wiring(w)), false) : true));
   for (const w of fresh) {
-    const moved = [...gone].find(([, old]) => withoutFolders(old) === withoutFolders(w));
-    if (moved) gone.delete(moved[0]);
-    (moved ? preExisting : breaks).push(wiring(w));
+    (take((old) => withoutFolders(old) === withoutFolders(w)) ? preExisting : breaks).push(wiring(w));
   }
-  fixed.push(...gone.values());
+  fixed.push(...gone);
 
   const failedBefore = new Set(unreadable(base));
   for (const w of unreadable(head)) if (!failedBefore.has(w)) unsure.push({ kind: "parse", title: w, detail: w });

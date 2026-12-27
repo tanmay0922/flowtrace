@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1
+
+- Express: stacked handlers (`app.post(path, check())` then `app.post(path, save)`), handler factories and `require('./package.json')` are no longer shown as problems
+
 ## 0.3.0
 
 - Big projects open fast: the app map is split into areas you click into, instead of one map that never finished drawing

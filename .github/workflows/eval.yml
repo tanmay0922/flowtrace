@@ -1,0 +1,48 @@
+name: Evaluate on real projects
+
+# Runs flowtrace on open-source projects and checks the answers (see eval/README.md).
+# The projects are only read: nothing of theirs is installed or run.
+on:
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 08:47 IST
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: Use the newest commit of each project instead of the pinned one
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  projects:
+    runs-on: ubuntu-latest
+    outputs:
+      names: ${{ steps.list.outputs.names }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: list
+        run: echo "names=$(jq -c '[.[].name]' eval/projects.json)" >> "$GITHUB_OUTPUT"
+
+  evaluate:
+    needs: projects
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.projects.outputs.names) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: ${{ matrix.project }}
+        env:
+          PROJECT: ${{ matrix.project }}
+          LATEST: ${{ inputs.latest && '--latest' || '' }}
+        run: npm run eval -- "$PROJECT" $LATEST

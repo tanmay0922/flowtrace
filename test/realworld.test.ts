@@ -197,3 +197,29 @@ test("monorepo: each app's own @/ alias, and shared workspace packages", async (
     assert.ok(page.calls.some((c) => c.endsWith("#getC")), "the screen reaches the shared package");
   });
 });
+
+test("Express: stacked handlers, handler factories and JSON imports are not problems; a deleted handler is", async () => {
+  const server = `const express = require("express"); const books = require("./books"); const security = require("./security"); const pkg = require("./package.json");
+const app = express();
+app.post("/api/books", security.check());
+app.post("/api/books", (req, res, next) => { next(); });
+app.post("/api/books", books.create);
+app.get("/api/books", security.guard("a"), handle(books.list));
+app.delete("/api/books/:id", books.remove);
+app.get("/api/twice", (req, res) => res.end());
+app.get("/api/twice", books.list);
+app.listen(1);`;
+  await project({
+    "package.json": '{"dependencies":{"express":"5.0.0"}}', "server.js": server,
+    "security.js": "exports.check = () => (req, res, next) => next(); exports.guard = (x) => (req, res, next) => next();",
+    "books.js": "exports.create = (req, res) => res.end(); exports.list = (req, res) => res.end();",
+  }, async (root) => {
+    const g = await indexBackend(root);
+    assert.deepEqual(g.warnings, ["DELETE /api/books/{id}: handler not resolved (server.js:7)", "duplicate route GET /api/twice: only the first one runs"]);
+    const post = g.endpoints.find((e) => e.id === "POST /api/books")!;
+    assert.equal(post.handler?.method, "create");
+    assert.ok(post.before!.length >= 1);
+    assert.equal(g.endpoints.find((e) => e.id === "GET /api/books")!.handler?.method, "list");
+    assert.match(g.endpoints.find((e) => e.id === "GET /api/twice")!.handler!.method, /inline/);
+  });
+});

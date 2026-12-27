@@ -1,0 +1,100 @@
+[
+  {
+    "name": "plane",
+    "repo": "makeplane/plane",
+    "commit": "6f1405541db8882ba343e8cf428ad1f56568735c",
+    "frontend": "apps/web",
+    "backend": "apps/api",
+    "breaks": 3,
+    "expect": {
+      "endpoints": 926,
+      "calls": 344,
+      "matched": 258,
+      "problems": 42
+    }
+  },
+  {
+    "name": "InvenTree",
+    "repo": "inventree/InvenTree",
+    "commit": "4f3e38c638365c5ba2d2c7695c624d54b23f0557",
+    "frontend": "src/frontend",
+    "backend": "src/backend/InvenTree",
+    "breaks": 2,
+    "expect": {
+      "endpoints": 906,
+      "calls": 118,
+      "matched": 62,
+      "problems": 0
+    }
+  },
+  {
+    "name": "juice-shop",
+    "repo": "juice-shop/juice-shop",
+    "commit": "2ce4a9b3f6eabb27affe2cdb80cee71958142ac2",
+    "frontend": "frontend",
+    "backend": ".",
+    "breaks": 3,
+    "expect": {
+      "endpoints": 117,
+      "calls": 100,
+      "matched": 81,
+      "problems": 0
+    }
+  },
+  {
+    "name": "jhipster",
+    "repo": "jhipster/jhipster-sample-app",
+    "commit": "cd6f935f6733d51b7051d1f50d418263ebc0dcd2",
+    "frontend": ".",
+    "backend": ".",
+    "breaks": 2,
+    "expect": {
+      "endpoints": 37,
+      "calls": 40,
+      "matched": 33,
+      "problems": 1
+    }
+  },
+  {
+    "name": "papermark",
+    "repo": "mfts/papermark",
+    "commit": "ed19717ec02a1ac79aecf5569159aa9d2d869312",
+    "frontend": ".",
+    "backend": ".",
+    "breaks": 3,
+    "expect": {
+      "endpoints": 381,
+      "calls": 696,
+      "matched": 609,
+      "problems": 44
+    }
+  },
+  {
+    "name": "formbricks",
+    "repo": "formbricks/formbricks",
+    "commit": "e92872ebb847c593989710a51a38a2c4230981a3",
+    "frontend": ".",
+    "backend": ".",
+    "breaks": 2,
+    "expect": {
+      "endpoints": 559,
+      "calls": 412,
+      "matched": 348,
+      "problems": 0
+    }
+  },
+  {
+    "name": "thingsboard",
+    "repo": "thingsboard/thingsboard",
+    "commit": "5b2d31e9b9ce1012d2c24d53bce9c4b480c6a3ca",
+    "frontend": "ui-ngx",
+    "backend": ".",
+    "breaks": 2,
+    "expect": {
+      "endpoints": 895,
+      "calls": 823,
+      "matched": 767,
+      "problems": 6
+    }
+  }
+]
